@@ -22,23 +22,31 @@ function throwawayKeys() {
 }
 
 describe.skipIf(!live)("x402layer live (free calls only)", () => {
-  it("lists plans and gives a firm quote for vc2-1c-1gb in ewr", async () => {
+  // Plans are picked by price, not by name: the seller renames them.
+  it("lists plans and gives a firm quote for the cheapest server of every provider", async () => {
     const client = new SellerClient(SELLERS.real);
     const { offers } = await client.catalog();
     console.log(`live: ${offers.length} offers`);
     expect(offers.length).toBeGreaterThan(50);
-    const offer = offers.find((o) => o.id === "vc2-1c-1gb");
-    expect(offer).toBeDefined();
+    const cheapest = new Map<string, (typeof offers)[number]>();
+    for (const o of offers.filter((o) => o.kind === "cpu" && o.rentable && o.inStock && o.regions.length > 0)) {
+      if (o.hourlyUsd < (cheapest.get(o.provider)?.hourlyUsd ?? Infinity)) cheapest.set(o.provider, o);
+    }
+    expect(cheapest.size).toBeGreaterThan(0);
 
-    const quote = await client.quote({ offer: offer!, regions: ["ewr"], hours: 1, estimateUsd: offer!.hourlyUsd }, "ewr", {
-      sshPublicKey: throwawayKeys().sshPublicKey,
-      maxTotalUsd: 0.05,
-    });
-    console.log(`live: quote ${quote.atomic} atomic ($${quote.amountUsd}) on ${quote.accepts.network}, asset ${quote.accepts.asset}`);
-    expect(quote.accepts.network).toBe(NETWORKS.real.caip2);
-    expect(quote.accepts.asset).toBe(NETWORKS.real.usdc);
-    expect(quote.amountUsd).toBeGreaterThanOrEqual(0.005);
-    expect(quote.amountUsd).toBeLessThanOrEqual(0.05);
+    await Promise.all(
+      [...cheapest.values()].map(async (offer) => {
+        const quote = await client.quote({ offer, regions: offer.regions, hours: 1, estimateUsd: offer.hourlyUsd }, offer.regions[0], {
+          sshPublicKey: throwawayKeys().sshPublicKey,
+          maxTotalUsd: 0.05,
+        });
+        console.log(`live: ${offer.id} (${offer.provider}) quote ${quote.atomic} atomic ($${quote.amountUsd}) on ${quote.accepts.network}`);
+        expect(quote.accepts.network).toBe(NETWORKS.real.caip2);
+        expect(quote.accepts.asset).toBe(NETWORKS.real.usdc);
+        expect(quote.amountUsd).toBeGreaterThanOrEqual(0.005);
+        expect(quote.amountUsd).toBeLessThanOrEqual(0.05);
+      }),
+    );
   }, 90_000);
 
   it("accepts a signed instance list from a fresh wallet", async () => {

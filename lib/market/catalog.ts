@@ -68,10 +68,11 @@ function parsePlan(row: unknown, seller: string): Offer | null {
     gpu: isGpu ? (gpuType ?? id) : null,
     regions,
     hourlyUsd: hourly,
-    listHourlyUsd: pos(row.vultr_hourly),
+    listHourlyUsd: pos(row.vultr_hourly) ?? pos(row.base_hourly),
     inStock: row.in_stock !== false,
     spot: false,
-    rentable: true,
+    // the seller refuses these for a plain machine: "available for AI deployments only"
+    rentable: provider !== "gpu-pool",
   };
 }
 

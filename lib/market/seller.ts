@@ -80,10 +80,28 @@ const said = (text: string) => {
 };
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/[.\s]+$/, "");
 
-function osIdFor(provider: string): number | string | undefined {
-  if (provider === "vultr") return 2284;
-  if (provider === "digitalocean") return "ubuntu-24-04-x64";
-  return undefined;
+type OsId = number | string;
+
+/**
+ * Ubuntu 24.04 per provider name; null = the provider takes no system choice (GPU pools). The seller renamed
+ * its providers in December 2026 (vultr → cloud-a, digitalocean → cloud-b, runpod → gpu-pool) and refuses a server
+ * order without a system, so a name that is not here is looked up in the seller's own list.
+ */
+const OS_IDS = new Map<string, OsId | null>([
+  ["vultr", 2284],
+  ["cloud-a", 2284],
+  ["digitalocean", "ubuntu-24-04-x64"],
+  ["cloud-b", "ubuntu-24-04-x64"],
+  ["runpod", null],
+  ["gpu-pool", null],
+]);
+
+/** Ubuntu 24.04 for this provider in the seller's list of systems, or null when it lists none. */
+function ubuntuFrom(raw: unknown, provider: string): OsId | null {
+  const rows = isObj(raw) && Array.isArray(raw.os) ? raw.os : [];
+  const row = rows.find((o) => isObj(o) && o.provider === provider && typeof o.name === "string" && /^ubuntu 24\.04\b/i.test(o.name));
+  const id = isObj(row) ? row.id : null;
+  return typeof id === "number" || (typeof id === "string" && id !== "") ? id : null;
 }
 
 function toInstance(raw: unknown): Instance | null {
@@ -178,6 +196,19 @@ export class SellerClient {
     return parsePlansFeed(parseJson(text), this.config.id);
   }
 
+  /** The system to order. A list that cannot be read leaves it out: the seller then says what is missing, before any payment. */
+  private async osId(provider: string): Promise<OsId | null> {
+    const known = OS_IDS.get(provider);
+    if (known !== undefined) return known;
+    try {
+      const response = await this.fetch(this.url("/compute/os"), { method: "GET", headers: { Accept: "application/json" }, signal: AbortSignal.timeout(this.timeouts.read) });
+      const text = await readTextCapped(response);
+      return response.ok ? ubuntuFrom(parseJson(text), provider) : null;
+    } catch {
+      return null;
+    }
+  }
+
   /** Paid or not, the seller's order endpoint gets the longer limit: its free quote alone has taken close to 30 s. */
   private postProvision(body: string, headers: Record<string, string> = {}): Promise<Response> {
     const signal = AbortSignal.timeout(this.timeouts.paid);
@@ -186,11 +217,11 @@ export class SellerClient {
 
   async quote(candidate: Candidate, region: string, opts: { sshPublicKey: string; maxTotalUsd: number }): Promise<Quote> {
     const hours = Math.ceil(candidate.hours);
-    const osId = osIdFor(candidate.offer.provider);
+    const osId = await this.osId(candidate.offer.provider);
     const body = JSON.stringify({
       plan: candidate.offer.id,
       region,
-      ...(osId === undefined ? {} : { os_id: osId }),
+      ...(osId === null ? {} : { os_id: osId }),
       label: LABEL,
       prepaid_hours: hours,
       ssh_public_key: opts.sshPublicKey,
