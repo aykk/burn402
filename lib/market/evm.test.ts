@@ -7,6 +7,7 @@ import { verifyTypedData, type Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PaymentProcessor, Settlement } from "../x402/processor";
+import { DemoSession } from "../demo/script";
 import { EvmWalletError, chainOfWallet, findBasePayment, isEvmAddress, makeWalletPayer, preparePayment, secondsLeft, signedByWallet, verifyWalletAuth, walletAuthChallenge, walletAuthHeaders, type PreparedPayment } from "./evm";
 import { BASE_NETWORKS, NETWORKS, checkPayment } from "./guard";
 import { Journal } from "./journal";
@@ -246,12 +247,13 @@ describe("findBasePayment", () => {
   it("gives the transaction once it is used", async () => {
     expect(await findBasePayment({ market: "test", payer, nonce, reader: { used: async () => true, usedIn: async () => TX } })).toEqual({ tx: TX });
   });
-  it("is unavailable when the chain cannot be read, the transaction cannot be found, or there is nothing to look for", async () => {
+  it("is unavailable when the chain cannot be read or there is nothing to look for; a used one whose transaction cannot be found still counts as paid", async () => {
     const boom = async () => {
       throw new Error("rpc down");
     };
     expect(await findBasePayment({ market: "test", payer, nonce, reader: { used: boom, usedIn: async () => TX } })).toBe("unavailable");
-    expect(await findBasePayment({ market: "test", payer, nonce, reader: { used: async () => true, usedIn: async () => null } })).toBe("unavailable");
+    expect(await findBasePayment({ market: "test", payer, nonce, reader: { used: async () => true, usedIn: async () => null } })).toEqual({ tx: null });
+    expect(await findBasePayment({ market: "test", payer, nonce, reader: { used: async () => true, usedIn: boom } })).toEqual({ tx: null });
     expect(await findBasePayment({ market: "test", payer, nonce: null, reader: { used: async () => true, usedIn: async () => TX } })).toBe("unavailable");
   });
 });
@@ -261,7 +263,7 @@ describe("findBasePayment", () => {
 const NEED: Need = { kind: "cpu", vcpus: 1, ramGb: 1, vramGb: 0, hours: 1, regions: [], allowSpot: false };
 const LIMITS: Limits = { budgetUsd: 1, rateUsdHr: 1 };
 
-function world(o: { activeAfterSec?: number } = {}) {
+function world(o: { activeAfterSec?: number; loseReplies?: boolean; findPayment?: MarketRunDeps["findPayment"] } = {}) {
   let t = T0;
   const now = () => t;
   const sleep = async (ms: number) => {
@@ -270,6 +272,7 @@ function world(o: { activeAfterSec?: number } = {}) {
   const account = privateKeyToAccount(generatePrivateKey());
   const base = new BaseProcessor();
   const seller = new TestSeller({ processor: new FakeProcessor(), baseProcessor: base, resourceUrl: `${SELLERS.test.baseUrl}/compute/provision`, now, activeAfterSec: o.activeAfterSec });
+  seller.faults = { ...seller.faults, loseReplies: o.loseReplies === true };
   const client = new SellerClient(SELLERS.test, { fetch: inProcess(seller), signer: null, chain: "base", now, sleep });
   const payer = makeWalletPayer(account.address);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "evm-run-"));
@@ -291,6 +294,7 @@ function world(o: { activeAfterSec?: number } = {}) {
     now,
     sleep,
     newCode: () => `code-${++codes}`,
+    findPayment: o.findPayment,
   };
   const run = new MarketRun(deps);
   /** The wallet signs the payment for the approval the run is waiting on, as the page has it do. */
@@ -308,7 +312,12 @@ function world(o: { activeAfterSec?: number } = {}) {
     const c = walletAuthChallenge(account.address, method, SellerClient.instancePath(run.view().machine!.id), { now });
     return (await walletAuthHeaders(by.address, { ...c }, await by.signMessage({ message: c.message })))!;
   };
-  return { run, seller, base, account, journal, payer, signAndApprove, signIn, advance: (ms: number) => (t += ms), events: () => journal.all().map((e) => e.event) };
+  /** The wallet's sign-in for one look at the seller's list of its machines. */
+  const signFind = async (by = account) => {
+    const c = walletAuthChallenge(by.address, "GET", SellerClient.INSTANCES_PATH, { now });
+    return (await walletAuthHeaders(by.address, c, await by.signMessage({ message: c.message })))!;
+  };
+  return { run, seller, base, account, journal, payer, signAndApprove, signIn, signFind, advance: (ms: number) => (t += ms), events: () => journal.all().map((e) => e.event) };
 }
 
 describe("a rental an Ethereum wallet pays for itself", () => {
@@ -509,5 +518,114 @@ describe("an open purchase whose machine an Ethereum wallet owns", () => {
     // the agent's own machine still has to be destroyed, not dismissed
     journal.append({ ...base, run: "r2", at: 3, event: "paid", instance: "m-2", agent: "FwrVkgVzCBMs1zfTBMW5zd2ZpKXv87SyggSu5nh7trPo" });
     expect(dismissOpenPurchase(journal.open()[0], journal).ok).toBe(false);
+  });
+});
+
+describe("a wallet-paid order whose answer never arrives", () => {
+  const paid = async () => ({ tx: TX });
+  const lost = async (o: Parameters<typeof world>[0] = {}) => {
+    const w = world({ loseReplies: true, findPayment: paid, ...o });
+    await w.run.start();
+    await w.signAndApprove();
+    return w;
+  };
+  const only = (w: ReturnType<typeof world>) => [...w.seller.machines.values()][0];
+
+  it("pays once, does not claim the seller delivered nothing, and offers to look", async () => {
+    const w = await lost();
+    const v = w.run.view();
+    expect(w.base.settled).toBe(1);
+    expect(w.seller.machines.size).toBe(1);
+    expect(v).toMatchObject({ phase: "failed", findable: true, machine: null, spent: "paid", payment: { tx: TX, status: "confirmed" } });
+    expect(v.error).toMatch(/did not say whether it made a machine/);
+    expect(v.error).not.toMatch(/did not deliver/);
+  });
+
+  it("through the session: the page asks for the message, the wallet signs it, and it works once", async () => {
+    const w = await lost();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => w.advance(0));
+    try {
+      const session = new DemoSession({ log: { push() {} } } as unknown as ConstructorParameters<typeof DemoSession>[0]);
+      Object.assign(session, { market: w.run, marketPayer: w.payer });
+      const id = w.run.view().id;
+      expect(session.walletSignInMessage(id, "look")).toMatchObject({ ok: false });
+      const ask = session.walletSignInMessage(id, "find");
+      if (!ask.ok) throw new Error(ask.error);
+      const signature = await w.account.signMessage({ message: ask.message });
+      // a signature given for the list is not taken for anything else
+      expect(await session.useWalletSignIn(id, "destroy", signature)).toMatchObject({ ok: false });
+      expect(await session.useWalletSignIn(id, "find", signature)).toMatchObject({ ok: true, run: { findable: false } });
+      expect(await session.useWalletSignIn(id, "find", signature)).toMatchObject({ ok: false });
+      expect(session.walletSignInMessage(id, "find")).toMatchObject({ ok: false });
+      await vi.waitFor(() => expect(w.run.view().machine?.id).toBe(only(w).id));
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("finds the machine with one signature, and the rental goes on as the wallet's", async () => {
+    const w = await lost();
+    w.advance(10_000);
+    expect(await w.run.find(await w.signFind())).toEqual({ ok: true });
+    await vi.waitFor(() => expect(w.run.view().phase).toBe("ready"));
+    const v = w.run.view();
+    expect(v).toMatchObject({ findable: false, error: null, machine: { id: only(w).id, ip: only(w).ip } });
+    expect(v.machine!.destroyAt).toBeGreaterThanOrEqual(only(w).expiresAt);
+    expect(w.journal.open()[0]).toMatchObject({ instance: only(w).id, lastEvent: "active" });
+    expect(w.base.settled).toBe(1);
+    expect(await w.run.destroyOwned(await w.signIn("DELETE"))).toEqual({ ok: true });
+    expect(only(w).destroyed).toBe(true);
+    expect(w.journal.open()).toEqual([]);
+  });
+
+  it("works when the chain could not be read, and the payment then counts as confirmed", async () => {
+    const w = await lost({ findPayment: async () => "unavailable" });
+    expect(w.run.view()).toMatchObject({ findable: true, spent: "maybe" });
+    expect(await w.run.find(await w.signFind())).toEqual({ ok: true });
+    expect(w.run.view()).toMatchObject({ spent: "paid", payment: { status: "confirmed", tx: null } });
+  });
+
+  it("a payment the token contract says was used counts as paid even when its transaction cannot be found", async () => {
+    const w = await lost({ findPayment: async () => ({ tx: null }) });
+    expect(w.run.view()).toMatchObject({ spent: "paid", payment: { status: "confirmed", tx: null } });
+    expect(w.run.view().error).not.toMatch(/could not be checked/);
+  });
+
+  it("never picks a machine that could be another one: other plan, other run, other end time, or two that fit", async () => {
+    const w = await lost();
+    const m = only(w);
+    const none = async () => {
+      const r = await w.run.find(await w.signFind());
+      expect(r.ok).toBe(false);
+      expect(w.run.view()).toMatchObject({ phase: "failed", machine: null, findable: true });
+      return r.ok ? "" : r.error;
+    };
+    const plan = m.plan;
+    m.plan = "vc2-other";
+    await none();
+    m.plan = plan;
+    const ends = m.expiresAt;
+    m.expiresAt = ends + 2 * 3600_000;
+    await none();
+    m.expiresAt = ends - 3600_000;
+    await none();
+    m.expiresAt = ends;
+    w.seller.machines.set("tsm-twin", { ...m, id: "tsm-twin" });
+    expect(await none()).toMatch(/more than one/);
+    w.seller.machines.delete("tsm-twin");
+    w.journal.append({ at: T0, run: "run-other", market: "test", seller: "x402layer-test", event: "active", plan, region: m.region, usd: 0.01, instance: m.id });
+    await none();
+  });
+
+  it("another wallet's signature finds nothing, a used one is refused, and a run that was not lost has nothing to find", async () => {
+    const w = await lost();
+    expect((await w.run.find(await w.signFind(privateKeyToAccount(generatePrivateKey())))).ok).toBe(false);
+    const once = await w.signFind();
+    expect(await w.run.find(once)).toEqual({ ok: true });
+    expect((await w.run.find(once)).ok).toBe(false);
+    const fine = world();
+    await fine.run.start();
+    expect(fine.run.view().findable).toBe(false);
+    expect((await fine.run.find(await fine.signFind())).ok).toBe(false);
   });
 });

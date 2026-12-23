@@ -118,7 +118,7 @@ export function MachinePanel({
    * One call to the seller as the wallet that owns the machine: the server hands over the seller's sign-in
    * message, the wallet signs it (free, it moves no money), and the server uses it once.
    */
-  const asOwner = async (kind: "look" | "destroy"): Promise<{ error: string | null; message: string | null }> => {
+  const asOwner = async (kind: "look" | "destroy" | "find"): Promise<{ error: string | null; message: string | null }> => {
     let ask: { message?: string; error?: string };
     try {
       const res = await fetch("/api/market/wallet", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ run: run.id, signIn: kind }) });
@@ -132,13 +132,13 @@ export function MachinePanel({
     return send("/api/market/wallet", { run: run.id, signIn: kind, signature: signed.signature });
   };
 
-  const check = async () => {
+  const check = async (kind: "look" | "find" = "look") => {
     if (inFlight.current) return;
     inFlight.current = true;
     try {
       setCheckError(null);
       setChecking(true);
-      setCheckError((await asOwner("look")).error);
+      setCheckError((await asOwner(kind)).error);
     } finally {
       setChecking(false);
       inFlight.current = false;
@@ -197,7 +197,7 @@ export function MachinePanel({
         )}
         {!m && p && ended && (
           <Row k="Machine">
-            <span className="text-foreground">None was delivered.</span>
+            <span className="text-foreground">{run.findable ? "Not known. The seller never said whether it made one." : "None was delivered."}</span>
           </Row>
         )}
         {!gone && m?.ip && (
@@ -269,6 +269,20 @@ export function MachinePanel({
           </Row>
         )}
       </dl>
+
+      {/* The seller never answered a wallet-paid order: its list of machines opens only to that wallet's signature. */}
+      {owner && run.findable && (
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-end gap-x-4 gap-y-2">
+            <button className={BTN} disabled={checking} onClick={() => void check("find")}>
+              {checking ? "Check your wallet…" : "Look for my machine"}
+            </button>
+          </div>
+          <p className="text-right text-[12px] leading-4 text-muted">This asks your wallet for a signature. It is free and moves no money.</p>
+          {wallet.connected?.address.toLowerCase() !== owner.toLowerCase() && <WalletConnect only="evm" />}
+          <ActionError what="No machine was found" message={checkError} onDismiss={() => setCheckError(null)} />
+        </div>
+      )}
 
       {canDestroy && (
         <div className="space-y-2">

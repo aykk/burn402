@@ -10,9 +10,9 @@ import { defaultJournal } from "./journal";
  * payments settle through the given processor (devnet in the app), machines are simulated.
  */
 
-export type Faults = { outOfStockRegions: string[]; quoteBumpPct: number; wrongAsset: boolean; fail5xxOnce: boolean; pending202: boolean; settlementPending409: boolean; settleThenReject: boolean };
+export type Faults = { outOfStockRegions: string[]; quoteBumpPct: number; wrongAsset: boolean; fail5xxOnce: boolean; pending202: boolean; settlementPending409: boolean; settleThenReject: boolean; loseReplies: boolean };
 
-export const NO_FAULTS: Faults = { outOfStockRegions: [], quoteBumpPct: 0, wrongAsset: false, fail5xxOnce: false, pending202: false, settlementPending409: false, settleThenReject: false };
+export const NO_FAULTS: Faults = { outOfStockRegions: [], quoteBumpPct: 0, wrongAsset: false, fail5xxOnce: false, pending202: false, settlementPending409: false, settleThenReject: false, loseReplies: false };
 
 export type Machine = { id: string; owner: string; plan: string; region: string; ip: string; createdAt: number; expiresAt: number; destroyed: boolean };
 
@@ -57,7 +57,7 @@ function parseFaults(raw: unknown): Partial<Faults> | null {
     } else if (k === "quoteBumpPct") {
       if (typeof v !== "number" || !Number.isFinite(v) || v < 0 || v > 100) return null;
       out.quoteBumpPct = v;
-    } else if (k === "wrongAsset" || k === "fail5xxOnce" || k === "pending202" || k === "settlementPending409" || k === "settleThenReject") {
+    } else if (k === "wrongAsset" || k === "fail5xxOnce" || k === "pending202" || k === "settlementPending409" || k === "settleThenReject" || k === "loseReplies") {
       if (typeof v !== "boolean") return null;
       out[k] = v;
     } else {
@@ -111,7 +111,11 @@ export class TestSeller {
     if (path === "/compute/plans" && method === "GET") return json(200, plansFeed);
     if (path === "/compute/regions" && method === "GET") return json(200, { regions: REGIONS });
     if (path === "/compute/os" && method === "GET") return json(200, { os: OS });
-    if (path === "/compute/provision" && method === "POST") return this.provision(request);
+    if (path === "/compute/provision" && method === "POST") {
+      const response = await this.provision(request);
+      // the order went through as usual, but the buyer never hears so, however often it asks
+      return this.faults.loseReplies && response.ok ? json(504, { error: "gateway timeout" }) : response;
+    }
     if (path === "/compute/_faults" && method === "POST") return this.setFaults(request, url);
     if (path === "/compute/instances" && method === "GET") {
       const auth = await this.auth(request, path);

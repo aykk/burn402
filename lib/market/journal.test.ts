@@ -140,6 +140,13 @@ describe("open purchases say plainly what they are", () => {
   const file2 = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), "journal-what-")), "p.jsonl");
   const at = (run: string, event: JournalEvent, extra: Partial<JournalEntry> = {}): JournalEntry => ({ at: 1, run, market: "test", seller: "testseller", event, plan: "vc2-1c-1gb", region: "ewr", usd: 0.010382, ...extra });
 
+  it("a payment an Ethereum wallet made never claims that no machine was made", () => {
+    const j = new Journal(file2());
+    j.append(at("w", "intent", { agent: `0x${"a".repeat(40)}` }));
+    j.append(at("w", "paid", { agent: `0x${"a".repeat(40)}`, instance: null }));
+    expect(j.open()[0].what).toBe("Your wallet paid $0.010382 for vc2-1c-1gb in ewr, and no machine is known for it. The seller may still have made one; only your wallet can ask.");
+  });
+
   it("labels each kind, with the last event and the overspend-test marker", () => {
     const j = new Journal(file2());
     j.append(at("kept", "intent"));

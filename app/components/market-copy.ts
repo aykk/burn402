@@ -246,7 +246,7 @@ const REFUSALS: Record<string, { title: string; sentence: string }> = {
 
 export type EndState = { title: string; sentence: string; next: string | null; tone: "ink" | "bad" };
 
-type EndRun = Pick<MarketRunView, "phase" | "refusal" | "error" | "leftOut" | "need" | "payment" | "machine" | "spent">;
+type EndRun = Pick<MarketRunView, "phase" | "refusal" | "error" | "leftOut" | "need" | "payment" | "machine" | "spent"> & Partial<Pick<MarketRunView, "findable">>;
 
 /**
  * What happened to the money once a payment was signed, said only when `spent` is not "nothing": the
@@ -262,6 +262,7 @@ function moneyNext(run: EndRun, said: string, listed: boolean): string | null {
     parts.push(run.spent === "paid" ? `${sentence(`${what} was paid`)}` : amount ? `A payment of ${amount} was sent and is not confirmed.` : "A payment was sent and is not confirmed.");
   }
   if (run.machine && run.machine.status !== "destroyed") parts.push("The machine may still be running. Use Destroy now below.");
+  else if (run.findable) parts.push("The seller may still have made your machine. Use Look for my machine below, before you start another run.");
   else if (!run.machine) parts.push(listed ? "It stays listed under open purchases until you dismiss it." : "It is no longer listed under open purchases.");
   return parts.join(" ");
 }

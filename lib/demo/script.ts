@@ -22,6 +22,8 @@ const sharedWallets = (): boolean => publicHosts().size > 0;
 const MARKET_WORKING: ReadonlySet<MarketPhase> = new Set(["scanning", "choosing", "quoting", "paying", "provisioning", "releasing"]);
 /** A sign-in message the wallet was handed is taken back within this long (the seller allows five minutes). */
 const SIGN_IN_TTL_MS = 4 * 60_000;
+/** What a wallet that owns its machine can sign in to the seller for. */
+export type WalletSignIn = "look" | "destroy" | "find";
 /** What an Ethereum wallet needs to know about the network it signs for, to switch to it or add it. */
 export type WalletNetwork = { chainId: number; name: string; rpcUrl: string; explorer: string };
 const shortEvm = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
@@ -47,8 +49,8 @@ export class DemoSession {
   private approving = false;
   /** The payment an Ethereum wallet was last asked to sign, kept so only its signature for exactly that is taken. */
   private walletPayment: { run: string; code: string; prepared: PreparedPayment } | null = null;
-  /** The sign-in message an Ethereum wallet was last asked to sign, to look at or destroy its own machine. Good once. */
-  private walletSignIn: { run: string; kind: "look" | "destroy"; challenge: WalletAuthChallenge; at: number } | null = null;
+  /** The sign-in message an Ethereum wallet was last asked to sign, to look at, destroy or find its own machine. Good once. */
+  private walletSignIn: { run: string; kind: WalletSignIn; challenge: WalletAuthChallenge; at: number } | null = null;
 
   constructor(rt: Runtime, kind: "owner" | "public" = "owner") {
     this.rt = rt;
@@ -306,21 +308,28 @@ export class DemoSession {
 
   /**
    * The sign-in message an Ethereum wallet signs to look at ("look") or destroy ("destroy") the machine it
-   * owns. The seller takes each signed message once, so a new one is made every time. Nothing is sent here.
+   * owns, or to look for one ("find") after a payment the seller never answered. The seller takes each signed message once, so a new one is made every time. Nothing is sent here.
    */
-  walletSignInMessage(runId: string, kind: "look" | "destroy"): { ok: true; message: string; wallet: string } | { ok: false; error: string } {
+  walletSignInMessage(runId: string, kind: WalletSignIn): { ok: true; message: string; wallet: string } | { ok: false; error: string } {
     const run = this.market;
     if (!run || run.view().id !== runId) return { ok: false, error: "that run is not the current run" };
     const payer = this.marketPayer;
-    const machine = run.view().machine;
-    if (!payer?.self || !machine) return { ok: false, error: "this run has no machine that your wallet owns" };
-    const challenge = walletAuthChallenge(payer.address, kind === "look" ? "GET" : "DELETE", SellerClient.instancePath(machine.id));
+    const { machine, findable } = run.view();
+    let path: string;
+    if (kind === "find") {
+      if (!payer?.self || !findable) return { ok: false, error: "this run has no lost machine to look for" };
+      path = SellerClient.INSTANCES_PATH;
+    } else {
+      if (!payer?.self || !machine) return { ok: false, error: "this run has no machine that your wallet owns" };
+      path = SellerClient.instancePath(machine.id);
+    }
+    const challenge = walletAuthChallenge(payer.address, kind === "destroy" ? "DELETE" : "GET", path);
     this.walletSignIn = { run: runId, kind, challenge, at: Date.now() };
     return { ok: true, message: challenge.message, wallet: payer.address };
   }
 
-  /** Uses the sign-in the wallet signed: one look at its machine, or its destroy. */
-  async useWalletSignIn(runId: string, kind: "look" | "destroy", signature: string): Promise<{ ok: true; run: MarketRunView } | { ok: false; error: string }> {
+  /** Uses the sign-in the wallet signed: one look at its machine, its destroy, or one search for a lost one. */
+  async useWalletSignIn(runId: string, kind: WalletSignIn, signature: string): Promise<{ ok: true; run: MarketRunView } | { ok: false; error: string }> {
     const run = this.market;
     const held = this.walletSignIn;
     const payer = this.marketPayer;
@@ -330,9 +339,10 @@ export class DemoSession {
     this.walletSignIn = null;
     const headers = await walletAuthHeaders(payer.address, held.challenge, signature);
     if (!headers) return { ok: false, error: "The signature was not accepted: it is not this wallet's signature of the sign-in message." };
-    const result = kind === "look" ? await run.look(headers) : await run.destroyOwned(headers);
+    const result = kind === "look" ? await run.look(headers) : kind === "find" ? await run.find(headers) : await run.destroyOwned(headers);
     if (!result.ok) return result;
     if (kind === "destroy") this.log.push("info", "MARKET", `run ${runId}: the wallet ${shortEvm(payer.address)} destroyed its machine`);
+    if (kind === "find") this.log.push("info", "MARKET", `run ${runId}: the wallet ${shortEvm(payer.address)} found the machine it paid for`);
     return { ok: true, run: run.view() };
   }
 

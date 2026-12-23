@@ -10,7 +10,7 @@ const need = { kind: "cpu" as const, vcpus: 1, ramGb: 1, vramGb: 0, hours: 1, re
 function run(over: Partial<MarketRunView>): MarketRunView {
   return {
     id: "mkt_1", market: "test", marketLabel: "Test seller", phase: "scanning", need, limits: { budgetUsd: 1, rateUsdHr: 0.05 },
-    askBeforePaying: true, wallet: null, walletApproved: false, chain: "solana", selfManaged: false, checkedAt: null, agent: { name: "your agent", ansName: "ans://x" }, sources: [], rows: [], leftOut: [], approval: null,
+    askBeforePaying: true, wallet: null, walletApproved: false, chain: "solana", selfManaged: false, checkedAt: null, findable: false, agent: { name: "your agent", ansName: "ans://x" }, sources: [], rows: [], leftOut: [], approval: null,
     payment: null, machine: null, attempts: [], startedAt: 0, paidAt: null, readyAt: null, releasedAt: null, error: null, refusal: null,
     spent: "nothing", fallbacks: [], choice: null, overspendTest: false, prices: null,
     ...over,
@@ -161,6 +161,11 @@ describe("endState", () => {
     expect(e.next).toBe("It is no longer listed under open purchases.");
     const other = endState(run({ phase: "failed", spent: "paid", payment: kept, error: "x" }), { listed: false })!;
     expect(other.next).toBe("$0.010382 was paid. It is no longer listed under open purchases.");
+  });
+  it("a wallet-paid order the seller never answered points to looking for the machine, not to dismissing it", () => {
+    const e = endState(run({ phase: "failed", spent: "paid", findable: true, payment: kept, error: "The seller took one payment of $0.010382 and did not say whether it made a machine." }))!;
+    expect(e.next).toBe("The seller may still have made your machine. Use Look for my machine below, before you start another run.");
+    expect(said(e)).not.toMatch(/nothing|deliver/i);
   });
   it("B1: a paid failure whose error does not name the amount adds it", () => {
     const e = endState(run({ phase: "failed", spent: "paid", payment: kept, error: "the run stopped on an unexpected error" }))!;

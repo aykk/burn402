@@ -43,10 +43,12 @@ export type OpenPurchase = {
 };
 
 /** One plain sentence for an open purchase. */
-function describeOpen(p: Pick<OpenPurchase, "plan" | "region" | "usd" | "instance" | "lastEvent">): string {
+function describeOpen(p: Pick<OpenPurchase, "plan" | "region" | "usd" | "instance" | "lastEvent"> & { agent?: string | null }): string {
   const usd = usdPlain(p.usd);
   const what = `${p.plan} in ${p.region}`;
   if (p.instance) return `Paid ${usd} for ${what}. Machine ${p.instance} may still be running.`;
+  // the seller's list answers only to the Ethereum wallet that paid, so the app cannot say that no machine was made
+  if (p.lastEvent === "paid" && /^0x[0-9a-fA-F]{40}$/.test(p.agent ?? "")) return `Your wallet paid ${usd} for ${what}, and no machine is known for it. The seller may still have made one; only your wallet can ask.`;
   if (p.lastEvent === "paid" || p.lastEvent === "active") return `The seller kept a payment of ${usd} for ${what} and delivered no machine.`;
   if (p.lastEvent === "unknown") return `A payment of ${usd} for ${what} was signed and sent, and it is not known whether it went through. No machine is known for it.`;
   return `A purchase of ${what} was started and its outcome was never recorded. A payment of up to ${usd} may have been made.`;

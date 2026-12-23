@@ -61,6 +61,11 @@ export type MarketRunView = {
   selfManaged: boolean;
   /** when the wallet last signed a look at its machine; null when it never has, or the agent owns the machine */
   checkedAt: number | null;
+  /**
+   * True when the connected wallet's payment was sent and the seller never said whether it made a machine.
+   * Only that wallet can ask the seller for its list of machines, so finding it needs a signature (see find()).
+   */
+  findable: boolean;
   agent: { name: string; ansName: string };
   sources: { name: string; ok: boolean; count: number; note: string | null }[];
   rows: OfferRow[];
@@ -150,9 +155,9 @@ export type MarketRunDeps = {
   log?: (line: string) => void;
   /**
    * Looks on chain for this run's transfer to the seller. Absent means the run cannot check.
-   * Never asked to pay; read-only.
+   * Never asked to pay; read-only. `tx` is null when the payment went through but its transaction was not found.
    */
-  findPayment?: (q: { payer: string; payTo: string; atomic: string; sinceMs: number; signature?: string; exclude?: string[] }) => Promise<{ tx: string } | null | "unavailable">;
+  findPayment?: (q: { payer: string; payTo: string; atomic: string; sinceMs: number; signature?: string; exclude?: string[] }) => Promise<{ tx: string | null } | null | "unavailable">;
   /** marks the overspend test's runs so they can never pass for the owner's */
   overspendTest?: boolean;
   /**
@@ -174,6 +179,8 @@ const PROBE_TRIES = 12;
 const PROBE_GAP_MS = 10_000;
 const PROBE_TIMEOUT_MS = 5_000;
 const EXPIRY_SLACK_MS = 120_000;
+/** How much later than the paid hours a machine found with the wallet's signature may end and still be this order's. */
+const LATE_START_MS = 15 * 60_000;
 const MAX_TIMER_MS = 2_147_483_647;
 const NO_WALLET = "Nothing was paid: no wallet is set up for this market.";
 const CHAIN_CHECKS = 6;
@@ -411,6 +418,8 @@ export class MarketRun {
   /** a wallet-owned machine: when the wallet last looked at it, and whether a look or the ready step is under way */
   private checkedAt: number | null = null;
   private looking = false;
+  /** a payment was sent and the seller never said whether it made a machine */
+  private unanswered = false;
   private readying = false;
   /** plan key -> the regions that failed for it, with the code */
   private readonly failures = new Map<string, { region: string; code: string }[]>();
@@ -510,6 +519,64 @@ export class MarketRun {
     }
   }
 
+  private get findable(): boolean {
+    return this.self && this.unanswered && this.phase === "failed" && !this.machine && this.payment !== null && this.current !== null;
+  }
+
+  /**
+   * After a wallet-paid order whose answer never came: looks for its machine in the seller's list, with a
+   * sign-in the wallet just signed. Exactly one machine must fit the order (plan, region and end time) and not
+   * belong to another run; then the rental goes on with it. Anything else changes nothing. Never pays.
+   */
+  async find(auth: Record<string, string>): Promise<{ ok: true } | { ok: false; error: string }> {
+    const q = this.current;
+    if (!this.findable || !q) return { ok: false, error: "this run has no lost machine to look for" };
+    if (this.looking) return { ok: false, error: "a check is already under way" };
+    this.looking = true;
+    try {
+      let list: Instance[];
+      let others: Set<string>;
+      try {
+        list = await this.d.seller.instances(auth);
+        others = new Set(this.d.journal.all().flatMap((e) => (e.run !== this.d.id && e.instance ? [e.instance] : [])));
+      } catch (e) {
+        return { ok: false, error: msg(e) };
+      }
+      if (!this.findable || !this.payment) return { ok: false, error: "this run has no lost machine to look for" };
+      const ends = (this.intentAt ?? this.payment.at) + q.hours * 3600_000;
+      const fits = list.filter(
+        (m) =>
+          m.plan === q.candidate.offer.id &&
+          m.region === q.region &&
+          m.status !== "destroyed" &&
+          m.expiresAt !== null &&
+          m.expiresAt * 1000 >= ends - EXPIRY_SLACK_MS &&
+          m.expiresAt * 1000 <= ends + LATE_START_MS &&
+          !others.has(m.id),
+      );
+      if (fits.length === 0) {
+        return { ok: false, error: "The seller lists no machine for your wallet that fits this order right now. A new one can take a few minutes to show up, so try again." };
+      }
+      if (fits.length > 1) {
+        return { ok: false, error: `The seller lists more than one machine that fits this order (${fits.map((m) => m.id).join(", ")}), so none was picked. Check with the seller which one is yours.` };
+      }
+      const inst = fits[0];
+      this.paidAt ??= this.payment.at;
+      this.confirmPayment(null);
+      this.unanswered = false;
+      this.ended = false;
+      this.error = null;
+      this.checkedAt = this.now();
+      this.updateRow(q.candidate.offer, { note: null });
+      this.attempt(q.candidate.offer.id, q.region, `found ${inst.id} with your wallet's signature`, true);
+      this.safeAppend(this.entry("paid", q, { usd: this.payment.usd, tx: this.payment.tx, instance: inst.id, detail: "found in the seller's list with the wallet's signature" }));
+      void this.guarded(() => this.provision(q, inst));
+      return { ok: true };
+    } finally {
+      this.looking = false;
+    }
+  }
+
   /** Destroys a wallet-owned machine with a sign-in its wallet just signed. */
   async destroyOwned(auth: Record<string, string>): Promise<{ ok: true } | { ok: false; error: string }> {
     const m = this.machine;
@@ -583,6 +650,7 @@ export class MarketRun {
       chain: this.chain,
       selfManaged: this.self,
       checkedAt: this.checkedAt,
+      findable: this.findable,
       agent: this.d.agent,
       sources: this.sources,
       rows: this.rows,
@@ -618,6 +686,7 @@ export class MarketRun {
         try {
           return await this.afterSignature(this.current, "unclear", `the run stopped on an unexpected error: ${msg(e)}`);
         } catch (e2) {
+          this.unanswered = true;
           return this.fail(this.unconfirmedText("unclear", true), "PAYMENT_UNCONFIRMED", `after-payment check failed: ${msg(e2)}`);
         }
       }
@@ -964,8 +1033,14 @@ export class MarketRun {
     if (!unknownWritten) this.safeAppend(this.entry("unknown", q, { usd, detail }));
     this.updateRow(q.candidate.offer, { note: detail });
     const found = await this.checkChain(q, CHAIN_CHECKS);
+    this.unanswered = kind === "unclear";
     if (found && found !== "unavailable" && this.payment) {
       this.confirmPayment(found.tx);
+      if (this.self && this.unanswered) {
+        // the machine list answers only to the paying wallet, so nobody has looked: do not say none was made
+        this.safeAppend(this.entry("paid", q, { usd, tx: found.tx, instance: null, detail: "the seller took the payment and did not say whether it made a machine" }));
+        return this.fail(`The seller took one payment of ${usdExact(this.payment.atomic)} and did not say whether it made a machine.`, "MACHINE_UNKNOWN");
+      }
       this.safeAppend(this.entry("paid", q, { usd, tx: found.tx, instance: null, detail: "the seller kept the payment and delivered no machine" }));
       return this.fail(`The seller took one payment of ${usdExact(this.payment.atomic)} and did not deliver a machine.`, "SELLER_KEPT_PAYMENT");
     }
@@ -996,13 +1071,15 @@ export class MarketRun {
 
   /**
    * Looks for this run's transfer on chain. Null when the run has no chain check or looked and
-   * found nothing; "unavailable" when every lookup failed.
+   * found nothing; "unavailable" when every lookup failed. A payment that went through without a
+   * transaction to show for it is looked up again until the tries run out, then returned with a null `tx`.
    */
-  private async checkChain(q: Quote, tries: number): Promise<{ tx: string } | null | "unavailable"> {
+  private async checkChain(q: Quote, tries: number): Promise<{ tx: string | null } | null | "unavailable"> {
     const find = this.d.findPayment;
     const p = this.payment;
     if (!find || !p) return null;
     let looked = false;
+    let used = false;
     for (let i = 0; i < tries; i++) {
       if (i > 0) await this.sleep(CHAIN_GAP_MS);
       try {
@@ -1010,10 +1087,12 @@ export class MarketRun {
         const r = await find(this.paySignature ? { ...base, signature: this.paySignature } : { ...base, exclude: this.otherRunsTx() });
         if (r === null) looked = true;
         else if (r !== "unavailable" && typeof r?.tx === "string" && r.tx) return r;
+        else if (r !== "unavailable" && r?.tx === null) used = true;
       } catch (e) {
         this.log(`chain check failed: ${msg(e)}`);
       }
     }
+    if (used) return { tx: null };
     return looked ? null : "unavailable";
   }
 
@@ -1093,6 +1172,7 @@ export class MarketRun {
         inst = null;
       }
       if (inst) this.setMachine(q, inst);
+      if (inst?.status === "destroyed") return this.fail("The seller reports the machine destroyed before it was ready.");
     }
     if (this.destroyRequested) return this.releaseOnRequest();
     return this.becomeReady(q, inst);

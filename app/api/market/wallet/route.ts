@@ -13,6 +13,7 @@ import { checkRequest } from "@/lib/market/session";
  *  - { run, code }: returns the message that wallet signs instead (USDC, exactly the quoted amount, to the seller)
  *    and the network it must be on.
  *  - { run, signIn: "look" | "destroy" }: the sign-in message the wallet signs to look at, or destroy, its machine.
+ *  - { run, signIn: "find" }: the same, to look for the machine of a payment the seller never answered.
  *  - { run, signIn, signature }: uses that signed sign-in, once. Returns the run.
  * All of it only works in the session that owns the run.
  */
@@ -37,7 +38,7 @@ export async function POST(request: Request) {
       if (!left.ok) return Response.json({ error: left.error }, { status: 400 });
       return Response.json(left.none ? { none: true } : { none: false, transaction: left.transaction, chain: left.chain, wallet: left.wallet, exact: left.exact });
     }
-    if (body.signIn === "look" || body.signIn === "destroy") {
+    if (body.signIn === "look" || body.signIn === "destroy" || body.signIn === "find") {
       if (typeof body.signature === "string") {
         const used = await who.session.useWalletSignIn(body.run, body.signIn, body.signature);
         return used.ok ? Response.json({ run: used.run }) : Response.json({ error: used.error }, { status: 400 });

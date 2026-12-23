@@ -299,7 +299,13 @@ export class SellerClient {
         last = `error ${response.status}, ${sellerReason(text)}`;
         continue;
       }
-      return this.paidOutcome(response, text);
+      const outcome = this.paidOutcome(response, text);
+      // An earlier try got no clear answer, so it may be the one that paid and made the machine. "Not accepted"
+      // now can just mean that this payment was already used: it says nothing about that first try.
+      if (outcome.kind === "not_charged" && last) {
+        return { kind: "unknown", detail: `${outcome.detail} An earlier try of the same payment got no clear answer (${last}), so it may have gone through.` };
+      }
+      return outcome;
     }
     return { kind: "unknown", detail: `${this.config.label} did not give a clear answer to the paid request after ${PAID_ATTEMPTS} tries (last: ${last}).` };
   }
@@ -350,8 +356,11 @@ export class SellerClient {
     return toInstance(raw);
   }
 
-  async instances(): Promise<Instance[]> {
-    const { response, text } = await this.signed("GET", "/compute/instances");
+  /** The path of the wallet's machine list, as a wallet signs it. */
+  static readonly INSTANCES_PATH = "/compute/instances";
+
+  async instances(auth?: Record<string, string>): Promise<Instance[]> {
+    const { response, text } = await this.signed("GET", SellerClient.INSTANCES_PATH, auth);
     if (!response.ok) throw new Error(`${this.config.label} could not list your machines (error ${response.status}): ${said(text)}`);
     const body = parseJson(text);
     const rows = Array.isArray(body) ? body : isObj(body) && Array.isArray(body.instances) ? body.instances : isObj(body) && Array.isArray(body.orders) ? body.orders : null;

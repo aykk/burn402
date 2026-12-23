@@ -300,6 +300,18 @@ describe("provision", () => {
     expect(await new SellerClient(config, { fetch }).provision(q, okPay())).toMatchObject({ kind: "not_charged", code: "PAYMENT_REJECTED" });
   });
 
+  it("a refusal after an unanswered try is unknown: that first try may be the one that paid", async () => {
+    const q = await quoteWith();
+    for (const refusal of [required402(), json(409, { quote_usd: 0.2 })]) {
+      const { fetch } = fakeFetch([required402(), json(504, { error: "gateway timeout" }), refusal]);
+      const pay = okPay();
+      const out = await new SellerClient(config, { fetch, sleep: async () => {} }).provision(q, pay);
+      expect(out.kind).toBe("unknown");
+      expect((out as { detail: string }).detail).toMatch(/earlier try of the same payment got no clear answer/);
+      expect(pay).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it("409 with quote_usd on the paid request is PRICE_CAP", async () => {
     const q = await quoteWith();
     const { fetch } = fakeFetch([required402(), json(409, { quote_usd: 0.2 })]);

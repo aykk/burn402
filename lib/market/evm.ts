@@ -330,10 +330,10 @@ function rpcReader(rpcUrl: string): BaseChainReader {
 /**
  * Whether the wallet's signed authorization was used, read from USDC itself: each authorization carries a
  * one-time number, and the token records when one is spent. Null when it was not (the money has not moved);
- * "unavailable" when the chain could not be read, or when it was used but its transaction could not be
- * found. Read-only; never pays.
+ * "unavailable" when the chain could not be read. A used one whose transaction could not be found is still
+ * a payment that went through: `tx` is null then. Read-only; never pays.
  */
-export async function findBasePayment(o: { market: MarketId; payer: string; nonce?: string | null; reader?: BaseChainReader }): Promise<{ tx: string } | null | "unavailable"> {
+export async function findBasePayment(o: { market: MarketId; payer: string; nonce?: string | null; reader?: BaseChainReader }): Promise<{ tx: string | null } | null | "unavailable"> {
   const net = BASE_NETWORKS[o.market];
   if (!o.nonce || !/^0x[0-9a-fA-F]{64}$/.test(o.nonce) || !isEvmAddress(o.payer)) return "unavailable";
   const reader = o.reader ?? rpcReader(net.rpcUrl);
@@ -343,9 +343,8 @@ export async function findBasePayment(o: { market: MarketId; payer: string; nonc
     return "unavailable";
   }
   try {
-    const tx = await reader.usedIn(net.usdc, o.payer, o.nonce);
-    return tx ? { tx } : "unavailable";
+    return { tx: (await reader.usedIn(net.usdc, o.payer, o.nonce)) || null };
   } catch {
-    return "unavailable";
+    return { tx: null };
   }
 }
