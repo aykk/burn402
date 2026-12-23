@@ -992,6 +992,35 @@ describe("MarketRun destroy", () => {
     expect(events()).toEqual(["intent", "paid", "released"]);
   });
 
+  it("a machine the seller reports destroyed while the run waits for it ends the run at once", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let looks = 0;
+    let deletes = 0;
+    const wrap = (f: typeof fetch) =>
+      (async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method === "DELETE") deletes++;
+        const response = await f(input, init);
+        if (init?.method === "POST" || !/\/compute\/instances\/[^/]+$/.test(String(input)) || ++looks < 2) return response;
+        const { instance } = await response.json();
+        return Response.json({ instance: { ...instance, status: "destroyed", ip_address: "" } });
+      }) as typeof fetch;
+    const { run, payer, processor, events, records, slept } = setup({ wrap, activeAfterSec: 1e9 });
+    await run.start();
+    await run.done;
+    const v = run.view();
+    expect(v.phase).toBe("failed");
+    expect(v.error).toBe("The seller reports the machine destroyed before it was ready.");
+    expect(v.machine?.status).toBe("destroyed");
+    expect(looks).toBe(2); // still pending, then destroyed: no look after that
+    expect(slept).toEqual([5_000, 5_000]);
+    expect(vi.getTimerCount()).toBe(0); // nothing left to destroy, so no retry is armed
+    expect(deletes).toBe(0);
+    expect(events()).toEqual(["intent", "paid"]);
+    expect(records).toEqual([expect.objectContaining({ outcome: "failed", usd: CHEAPEST_USD, tx: "tx-1" })]);
+    expect(payer.calls).toBe(1);
+    expect(processor.settled).toBe(1);
+  });
+
   it("auto-destroy fires at destroyAt", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const { run, seller, now, advance } = setup();
@@ -1297,6 +1326,128 @@ describe("MarketRun fallback notes (N6)", () => {
       "vc2-1c-1gb was out of stock in ewr, ord and dfw, so the agent used do:s-1vcpu-1gb.",
       "vhp-1c-1gb-amd was out of stock in ewr, ord and dfw, so the agent used do:s-1vcpu-1gb.",
     ]);
+  });
+});
+
+/** Holds every unpaid order request until the test answers it by "plan/region". */
+function held() {
+  const waiting = new Map<string, () => void>();
+  const asked: string[] = [];
+  const wrap = (f: typeof fetch) =>
+    (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST" && !new Headers(init.headers).has("PAYMENT-SIGNATURE")) {
+        const b = JSON.parse(String(init.body));
+        const key = `${b.plan}/${b.region}`;
+        asked.push(key);
+        await new Promise<void>((resolve) => waiting.set(key, resolve));
+        waiting.delete(key);
+      }
+      return f(input, init);
+    }) as typeof fetch;
+  const open = () => [...waiting.keys()];
+  const asks = (n: number) => vi.waitFor(() => expect(asked).toHaveLength(n));
+  const answer = (key: string) => {
+    expect(open()).toContain(key);
+    waiting.get(key)!();
+  };
+  /** lets everything that can still happen, happen */
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+  return { wrap, asked, open, asks, answer, settle };
+}
+
+describe("MarketRun quotes in parallel", () => {
+  const A = "vc2-1c-1gb";
+  const said = (run: MarketRun) => run.view().attempts.map((a) => `${a.plan}/${a.region} ${a.ok ? "ok" : a.code}`);
+
+  it("asks for three at once and no more, and a slow best quote still comes first", async () => {
+    const h = held();
+    const { run, payer } = setup({ ask: true, wrap: h.wrap });
+    const started = run.start();
+    await h.asks(3);
+    const [first, second, third] = h.open();
+    expect(first).toBe(`${A}/ewr`);
+    h.answer(third);
+    h.answer(second);
+    await h.settle();
+    // the cheapest plan has not answered: nothing is written down out of order, and nothing is offered yet
+    expect(run.view().phase).toBe("quoting");
+    expect(run.view().attempts).toEqual([]);
+    h.answer(first);
+    await started;
+    expect(h.asked).toHaveLength(3);
+    expect(said(run)).toEqual([`${first} ok`, `${second} ok`, `${third} ok`]);
+    expect(run.view().approval).toMatchObject({ plan: A, region: "ewr", usd: CHEAPEST_USD });
+    expect(payer.calls).toBe(0);
+  });
+
+  it("a failed quote moves that plan to its next region while the others are still waiting", async () => {
+    const h = held();
+    const { run } = setup({ ask: true, wrap: h.wrap, faults: { outOfStockRegions: ["ewr"] } });
+    const started = run.start();
+    await h.asks(3);
+    const others = h.open().slice(1);
+    h.answer(`${A}/ewr`);
+    await h.asks(4);
+    expect(h.open().sort()).toEqual([...others, `${A}/ord`].sort());
+    while (run.view().phase === "quoting") {
+      h.open().reverse().forEach(h.answer);
+      await h.settle();
+    }
+    await started;
+    expect(said(run).slice(0, 2)).toEqual([`${A}/ewr OUT_OF_STOCK`, `${A}/ord ok`]);
+    expect(run.view().approval).toMatchObject({ plan: A, region: "ord" });
+  });
+
+  it("stops after eight failures, and reports the last one in ranked order", async () => {
+    const h = held();
+    const refusing = (f: typeof fetch) =>
+      (async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method !== "POST") return f(input, init);
+        const { plan, region } = JSON.parse(String(init.body));
+        return Response.json({ error: `no ${plan} in ${region}` }, { status: 503 });
+      }) as typeof fetch;
+    const { run, payer } = setup({ wrap: (f) => h.wrap(refusing(f)) });
+    const started = run.start();
+    let most = 0;
+    while (["scanning", "choosing", "quoting"].includes(run.view().phase)) {
+      most = Math.max(most, h.open().length);
+      h.open().reverse().forEach(h.answer); // the lowest-ranked plan always answers first
+      await h.settle();
+    }
+    await started;
+    expect(most).toBe(3);
+    expect(run.view().phase).toBe("failed");
+    // three regions of the best plan, three of the next, two of the third, in that order
+    const got = run.view().attempts;
+    expect(h.asked).toHaveLength(8);
+    expect(got.map((a) => a.what)).toEqual(got.map((a) => expect.stringContaining(`no ${a.plan} in ${a.region}`)));
+    const plans = got.map((a) => a.plan);
+    expect(plans).toEqual([A, A, A, plans[3], plans[3], plans[3], plans[6], plans[6]]);
+    expect(new Set(plans).size).toBe(3);
+    expect(run.view().error).toContain(`no ${got[7].plan} in ${got[7].region}`);
+    expect(payer.calls).toBe(0);
+  });
+
+  it("stopped while three quotes are out: the late answers change nothing and nothing more is asked", async () => {
+    const h = held();
+    const { run, payer, events, records } = setup({ wrap: h.wrap, faults: { outOfStockRegions: ["ewr"] } });
+    const started = run.start();
+    await h.asks(3);
+    h.answer(h.open()[1]); // answered before the stop, still waiting for the plan ranked above it
+    await h.settle();
+    await run.destroy();
+    await run.done;
+    const before = structuredClone(run.view());
+    expect(before).toMatchObject({ phase: "refused", refusal: { code: "STOPPED" }, attempts: [] });
+    const asked = h.asked.length;
+    h.open().forEach(h.answer);
+    await started;
+    await h.settle();
+    expect(run.view()).toEqual(before);
+    expect(h.asked).toHaveLength(asked);
+    expect(events()).toEqual([]);
+    expect(records).toHaveLength(1);
+    expect(payer.calls).toBe(0);
   });
 });
 

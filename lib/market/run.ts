@@ -168,6 +168,7 @@ export type MarketRunDeps = {
 };
 
 const MAX_QUOTES = 3;
+const QUOTES_AT_ONCE = 3;
 const MAX_QUOTE_FAILURES = 8;
 const MAX_REGIONS = 3;
 const MAX_FALLBACKS = 3;
@@ -349,6 +350,13 @@ function mappedIpv4(ip: string): string | null {
 }
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** What the seller said to one unpaid quote request, after the check against the limits. */
+type Answer = { ok: true; q: Quote } | { ok: false; why: string; code: string; quoteUsd?: number; atomic?: string };
+
+/** One ranked plan while quotes are collected: its regions still to ask, and the answers not written down yet. */
+type Lane = { c: Candidate; key: string; regions: string[]; answers: { region: string; answer: Answer }[]; failed: number; quoted: boolean; done: boolean; asking: Promise<void> | null };
+
 const keyOf = (seller: string, id: string) => `${seller}\u0000${id}`;
 
 function tcpProbe(ip: string): Promise<boolean> {
@@ -783,17 +791,7 @@ export class MarketRun {
     } catch (e) {
       return this.fail(`Could not create an SSH key: ${msg(e)}`);
     }
-    for (const c of ranked) {
-      if (this.stopped || this.quotes.length >= MAX_QUOTES || this.quoteFailures >= MAX_QUOTE_FAILURES) break;
-      for (const region of c.regions.slice(0, MAX_REGIONS)) {
-        if (this.stopped || this.quoteFailures >= MAX_QUOTE_FAILURES) break;
-        const q = await this.tryQuote(c, region);
-        if (q) {
-          this.quotes.push(q);
-          break;
-        }
-      }
-    }
+    await this.collectQuotes(ranked);
     if (this.stopped) return;
     if (this.quotes.length === 0) return this.fail(`No seller gave a usable quote. The last problem: ${this.lastQuoteError || "no seller answered."}`);
     this.quotes.sort(cheapestThenBest);
@@ -801,16 +799,89 @@ export class MarketRun {
     return this.offer(this.quotes[0]);
   }
 
+  /**
+   * Asks for quotes a few at a time and ends up exactly where asking one by one would: each plan tries its
+   * regions in order, and a request is sent only when asking in ranked order would certainly have come to
+   * it, however the requests before it turn out. Answers are written down in ranked order, whatever order
+   * they arrive in. Once the run is stopped, nothing more is asked and later answers are dropped.
+   */
+  private async collectQuotes(ranked: Candidate[]): Promise<void> {
+    const lanes: Lane[] = ranked.map((c) => ({ c, key: keyOf(c.offer.seller, c.offer.id), regions: c.regions.slice(0, MAX_REGIONS), answers: [], failed: 0, quoted: false, done: false, asking: null }));
+    let first = 0; // the first lane whose answers are not all written down yet
+    while (!this.stopped) {
+      this.askNext(lanes);
+      for (; first < lanes.length; first++) {
+        const lane = lanes[first];
+        for (const { region, answer } of lane.answers.splice(0)) {
+          const q = this.takeAnswer(lane.c, region, answer);
+          if (q) this.quotes.push(q);
+        }
+        if (!lane.done) break;
+      }
+      const asking = lanes.flatMap((l) => l.asking ?? []);
+      if (asking.length === 0) return;
+      await Promise.race(asking);
+    }
+  }
+
+  /** Starts every request that is certain to be needed, best plan first, up to QUOTES_AT_ONCE under way. */
+  private askNext(lanes: Lane[]): void {
+    let asking = lanes.filter((l) => l.asking).length;
+    // the most quotes and failures the lanes before this one can still end with
+    let quotes = 0;
+    let failures = 0;
+    const open = new Set<string>();
+    for (const lane of lanes) {
+      if (asking >= QUOTES_AT_ONCE || quotes >= MAX_QUOTES || failures >= MAX_QUOTE_FAILURES) return;
+      // a plan listed twice waits for its first listing, which settles the regions already tried
+      if (!lane.done && !lane.asking && !open.has(lane.key) && failures + lane.failed < MAX_QUOTE_FAILURES) {
+        this.askLane(lane);
+        if (lane.asking) asking++;
+      }
+      if (!lane.done) open.add(lane.key);
+      if (!lane.done || lane.quoted) quotes++;
+      failures += lane.failed + (lane.done ? 0 : lane.regions.length + (lane.asking ? 1 : 0));
+    }
+  }
+
+  /** Asks for the lane's next region not tried before; the lane is done when there is none. */
+  private askLane(lane: Lane): void {
+    let region = lane.regions.shift();
+    while (region !== undefined && !this.firstTry(lane.c, region)) region = lane.regions.shift();
+    if (region === undefined) {
+      lane.done = true;
+      return;
+    }
+    const at = region;
+    lane.asking = this.askQuote(lane.c, at).then((answer) => {
+      lane.asking = null;
+      lane.answers.push({ region: at, answer });
+      if (answer.ok) lane.quoted = true;
+      else lane.failed++;
+      lane.done = answer.ok || lane.regions.length === 0;
+    });
+  }
+
   /** One unpaid quote, checked against the limits. Null when it failed (logged). */
   private async tryQuote(c: Candidate, region: string): Promise<Quote | null> {
+    return this.firstTry(c, region) ? this.takeAnswer(c, region, await this.askQuote(c, region)) : null;
+  }
+
+  /** Marks a plan and region as tried. False when it was tried before, or there is no key to ask with. */
+  private firstTry(c: Candidate, region: string): boolean {
     const k = `${keyOf(c.offer.seller, c.offer.id)}\u0000${region}`;
-    if (this.tried.has(k) || !this.key) return null;
+    if (this.tried.has(k) || !this.key) return false;
     this.tried.add(k);
+    return true;
+  }
+
+  /** Asks for one unpaid quote and checks it against the limits. Changes nothing in the run. */
+  private async askQuote(c: Candidate, region: string): Promise<Answer> {
     let q: Quote;
     try {
-      q = await this.d.seller.quote(c, region, { sshPublicKey: this.key.publicKey, maxTotalUsd: this.d.limits.budgetUsd });
+      q = await this.d.seller.quote(c, region, { sshPublicKey: this.key!.publicKey, maxTotalUsd: this.d.limits.budgetUsd });
     } catch (e) {
-      return e instanceof QuoteError ? this.quoteFailed(c, region, e.message, e.code) : this.quoteFailed(c, region, msg(e), "SELLER_ERROR");
+      return { ok: false, why: msg(e), code: e instanceof QuoteError ? e.code : "SELLER_ERROR" };
     }
     const g = checkPayment({
       accepts: q.accepts,
@@ -822,7 +893,13 @@ export class MarketRun {
       alreadyPaid: this.alreadyPaid,
       chain: this.chain,
     });
-    if (!g.ok) return this.quoteFailed(c, region, g.detail, g.code, q.amountUsd, q.atomic);
+    return g.ok ? { ok: true, q } : { ok: false, why: g.detail, code: g.code, quoteUsd: q.amountUsd, atomic: q.atomic };
+  }
+
+  /** Writes an answer down in the run's log and rows. Null when it is not a usable quote. */
+  private takeAnswer(c: Candidate, region: string, a: Answer): Quote | null {
+    if (!a.ok) return this.quoteFailed(c, region, a.why, a.code, a.quoteUsd, a.atomic);
+    const q = a.q;
     this.attempt(c.offer.id, region, `quoted ${usdExact(q.atomic)}`, true);
     this.updateRow(c.offer, { state: "quoted", region, hours: q.hours, quoteUsd: q.amountUsd, quoteExact: usdExact(q.atomic), note: null, code: null });
     return q;

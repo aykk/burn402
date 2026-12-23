@@ -16,6 +16,10 @@ Branch `upgrade-2026-12`, made from `x402-market` (`631805f`). Local only, nothi
    unanswered try is "unknown", not "not charged". A machine destroyed while waiting ends the run at once.
 4. **Payments made on Base are labelled Base**, not Solana.
 5. **Packages:** `npm audit` went from 5 warnings (1 critical) to 0.
+6. **Price quotes are fetched three at a time** (`collectQuotes` in `lib/market/run.ts`). Answers are written down in
+   ranked order, so the choice, the limits (3 quotes, 8 failures) and the log are the same as one by one. The new code
+   matched the old on 1,500 random simulated markets. Payment code is unchanged, and the retry at pay time still asks
+   one by one.
 
 The app has no AI prompts or model names, so there was nothing to move off Opus 5.5.
 
@@ -23,9 +27,12 @@ The app has no AI prompts or model names, so there was nothing to move off Opus 
 
 | | Before | After |
 |---|---|---|
-| Tests | 945 passed, 4 skipped | 961 passed, 4 skipped |
+| Tests | 945 passed, 4 skipped | 966 passed, 4 skipped |
 | `npm audit` | 5 | 0 |
 | Real seller, free quote for a server | refused (400) | quoted, both providers (and one `cloud-a` GPU) |
+| Quoting, real seller, 3 free quotes (one run each) | 14.4 s | 4.7 s |
+| Quoting, simulated seller, 1 s per quote | 3.0 s | 1.0 s |
+| The same, best region out of stock (5 quotes asked) | 5.0 s | 2.0 s |
 | Solana rental on devnet, through the app | not run before the upgrade | passes |
 | Base rental on Base Sepolia, through the app | stops at payment | stops at payment (no test USDC) |
 
@@ -36,7 +43,8 @@ The app has no AI prompts or model names, so there was nothing to move off Opus 
 - No real-money purchase and no real MetaMask signature was made in this upgrade.
 - "Look for my machine" was checked in the browser with a stand-in wallet and simulated server answers; the server side
   is covered by unit tests.
-- Destroyed-while-waiting has no test of its own.
+- Quoting three at a time was not run through the app in a browser, and no rental was made with it. It was checked with
+  unit tests, the comparison above and free quotes from the real seller.
 - The `revoke` and `visitor` variants of the wallet test were not run.
 
 ## Still open
@@ -51,8 +59,7 @@ The app has no AI prompts or model names, so there was nothing to move off Opus 
 ## Next
 
 1. Fund the stand-in wallet and prove the Base payment.
-2. Ask for quotes in parallel. They go one after another now (up to 3 quotes, 8 failures, 60 s each).
-3. Run `npm run test:live` now and then: it is what caught the seller's rename. It needs the ANS servers running.
-4. Larger updates left out: @x402/* 2.35, Next 16.5, React 19.3, @solana/kit 8.7, turbo-upload 0.7, TypeScript 7,
+2. Run `npm run test:live` now and then: it is what caught the seller's rename. It needs the ANS servers running.
+3. Larger updates left out: @x402/* 2.35, Next 16.5, React 19.3, @solana/kit 8.7, turbo-upload 0.7, TypeScript 7,
    ESLint 10.
-5. `LAUNCH.md` is not committed. `config/ans/tl-root-keys.txt` stays uncommitted on purpose.
+4. `LAUNCH.md` is not committed. `config/ans/tl-root-keys.txt` stays uncommitted on purpose.
