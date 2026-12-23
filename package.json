@@ -33,7 +33,7 @@
     "next": "16.4.6",
     "react": "19.2.8",
     "react-dom": "19.2.8",
-    "viem": "2.58.6"
+    "viem": "2.58.15"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",
