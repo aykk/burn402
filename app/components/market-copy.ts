@@ -93,15 +93,20 @@ export function surchargeLine(s: NonNullable<MarketRunView["approval"]>["surchar
   return `Includes the seller's ${s.pct}% surcharge for rentals under ${hoursText(s.underHours)}.`;
 }
 
-const NETWORK: Record<MarketId, string> = { test: "Solana devnet", real: "Solana mainnet" };
+const NETWORK: Record<MarketId, { solana: string; base: string }> = {
+  test: { solana: "Solana devnet", base: "Base Sepolia" },
+  real: { solana: "Solana mainnet", base: "Base" },
+};
 
-type PaymentFacts = Pick<NonNullable<MarketRunView["payment"]>, "atomic" | "status">;
+type PaymentFacts = Pick<NonNullable<MarketRunView["payment"]>, "atomic" | "status"> & { payer?: string };
 
 /** The payment as the meter states it: settled only once confirmed, always the exact amount. */
 export function paymentLine(p: PaymentFacts, market: MarketId, opts: { amount?: boolean } = {}): string {
   // Without the amount when the meter's big figure already is that amount.
   const amount = opts.amount === false ? "" : ` ${usdExact(p.atomic)}`;
-  return p.status === "confirmed" ? `Paid${amount} over x402, confirmed on ${NETWORK[market]}.` : `Sent${amount} over x402 on ${NETWORK[market]}, not confirmed yet.`;
+  // an Ethereum address pays on Base, a Solana one on Solana
+  const network = NETWORK[market][p.payer?.startsWith("0x") ? "base" : "solana"];
+  return p.status === "confirmed" ? `Paid${amount} over x402, confirmed on ${network}.` : `Sent${amount} over x402 on ${network}, not confirmed yet.`;
 }
 
 /**

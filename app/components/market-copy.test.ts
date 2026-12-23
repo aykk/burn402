@@ -72,6 +72,9 @@ describe("wording", () => {
   });
   it("the payment line says confirmed only for a confirmed payment, with the exact amount", () => {
     expect(paymentLine({ atomic: "10382", status: "confirmed" }, "test")).toBe("Paid $0.010382 over x402, confirmed on Solana devnet.");
+    const payer = "0xf821356Fef7B8E6B852771195c87913aA0fED801";
+    expect(paymentLine({ atomic: "10382", status: "confirmed", payer }, "test")).toBe("Paid $0.010382 over x402, confirmed on Base Sepolia.");
+    expect(paymentLine({ atomic: "10382", status: "unconfirmed", payer }, "real")).toBe("Sent $0.010382 over x402 on Base, not confirmed yet.");
     expect(paymentLine({ atomic: "10382", status: "unconfirmed" }, "real")).toBe("Sent $0.010382 over x402 on Solana mainnet, not confirmed yet.");
   });
   it("after an early destroy, short facts: what was paid for, how long it ran, and that unused time is not refunded", () => {
