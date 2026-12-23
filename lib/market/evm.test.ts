@@ -242,19 +242,29 @@ describe("findBasePayment", () => {
   const payer = "0x52908400098527886E0F7030069857D2E4169EE7";
   const nonce = `0x${"cd".repeat(32)}`;
   it("says the money has not moved while the authorization is unused", async () => {
-    expect(await findBasePayment({ market: "test", payer, nonce, reader: { used: async () => false, usedIn: async () => TX } })).toBeNull();
+    expect(await findBasePayment({ market: "test", payer, nonce, reader: { used: async () => false, usedIn: async () => TX, canceled: async () => false } })).toBeNull();
   });
   it("gives the transaction once it is used", async () => {
-    expect(await findBasePayment({ market: "test", payer, nonce, reader: { used: async () => true, usedIn: async () => TX } })).toEqual({ tx: TX });
+    expect(await findBasePayment({ market: "test", payer, nonce, reader: { used: async () => true, usedIn: async () => TX, canceled: async () => false } })).toEqual({ tx: TX });
   });
   it("is unavailable when the chain cannot be read or there is nothing to look for; a used one whose transaction cannot be found still counts as paid", async () => {
     const boom = async () => {
       throw new Error("rpc down");
     };
-    expect(await findBasePayment({ market: "test", payer, nonce, reader: { used: boom, usedIn: async () => TX } })).toBe("unavailable");
-    expect(await findBasePayment({ market: "test", payer, nonce, reader: { used: async () => true, usedIn: async () => null } })).toEqual({ tx: null });
-    expect(await findBasePayment({ market: "test", payer, nonce, reader: { used: async () => true, usedIn: boom } })).toEqual({ tx: null });
-    expect(await findBasePayment({ market: "test", payer, nonce: null, reader: { used: async () => true, usedIn: async () => TX } })).toBe("unavailable");
+    expect(await findBasePayment({ market: "test", payer, nonce, reader: { used: boom, usedIn: async () => TX, canceled: async () => false } })).toBe("unavailable");
+    expect(await findBasePayment({ market: "test", payer, nonce, reader: { used: async () => true, usedIn: async () => null, canceled: async () => false } })).toEqual({ tx: null });
+    expect(await findBasePayment({ market: "test", payer, nonce, reader: { used: async () => true, usedIn: boom, canceled: async () => false } })).toEqual({ tx: null });
+    expect(await findBasePayment({ market: "test", payer, nonce: null, reader: { used: async () => true, usedIn: async () => TX, canceled: async () => false } })).toBe("unavailable");
+  });
+  it("a cancelled authorization is not a payment, though the token marks it used; unknown either way is not a payment either", async () => {
+    const boom = async () => {
+      throw new Error("rpc down");
+    };
+    const look = (usedIn: () => Promise<string | null>, canceled: () => Promise<boolean>) => findBasePayment({ market: "test", payer, nonce, reader: { used: async () => true, usedIn, canceled } });
+    expect(await look(async () => null, async () => true)).toBeNull();
+    expect(await look(boom, async () => true)).toBeNull();
+    expect(await look(async () => null, boom)).toBe("unavailable");
+    expect(await look(boom, boom)).toBe("unavailable");
   });
 });
 
@@ -583,6 +593,14 @@ describe("a wallet-paid order whose answer never arrives", () => {
     expect(w.run.view()).toMatchObject({ findable: true, spent: "maybe" });
     expect(await w.run.find(await w.signFind())).toEqual({ ok: true });
     expect(w.run.view()).toMatchObject({ spent: "paid", payment: { status: "confirmed", tx: null } });
+  });
+
+  it("a payment that turns out to be cancelled is not recorded as paid, even after an earlier look said used", async () => {
+    let n = 0;
+    const w = await lost({ findPayment: async () => (n++ === 0 ? { tx: null } : null) });
+    expect(w.run.view().spent).toBe("maybe");
+    expect(w.run.view().error).toMatch(/no transfer was found on chain/);
+    expect(w.events()).not.toContain("paid");
   });
 
   it("a payment the token contract says was used counts as paid even when its transaction cannot be found", async () => {

@@ -1085,7 +1085,11 @@ export class MarketRun {
       try {
         const base = { payer: p.payer, payTo: q.accepts.payTo, atomic: p.atomic, sinceMs: this.intentAt ?? this.startedAt };
         const r = await find(this.paySignature ? { ...base, signature: this.paySignature } : { ...base, exclude: this.otherRunsTx() });
-        if (r === null) looked = true;
+        if (r === null) {
+          // the newest look counts: "not used", or used up by a cancellation, takes back an earlier "used"
+          looked = true;
+          used = false;
+        }
         else if (r !== "unavailable" && typeof r?.tx === "string" && r.tx) return r;
         else if (r !== "unavailable" && r?.tx === null) used = true;
       } catch (e) {

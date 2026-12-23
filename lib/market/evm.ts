@@ -299,7 +299,7 @@ export async function verifyWalletAuth(
 
 // ---- looking a payment up on chain ------------------------------------------------------------
 
-const USDC_ABI = parseAbi(["function authorizationState(address authorizer, bytes32 nonce) view returns (bool)", "event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce)"]);
+const USDC_ABI = parseAbi(["function authorizationState(address authorizer, bytes32 nonce) view returns (bool)", "event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce)", "event AuthorizationCanceled(address indexed authorizer, bytes32 indexed nonce)"]);
 /** How far back the payment's transaction is looked for: a little over the two hours a signature can last (a block every 2 s). */
 const LOOKBACK_BLOCKS = BigInt(4000);
 
@@ -307,31 +307,36 @@ export type BaseChainReader = {
   used(usdc: string, payer: string, nonce: string): Promise<boolean>;
   /** the transaction that used the authorization, when it can be found */
   usedIn(usdc: string, payer: string, nonce: string): Promise<string | null>;
+  /** whether the wallet cancelled the authorization: the token then counts it as used too, but no money moved */
+  canceled(usdc: string, payer: string, nonce: string): Promise<boolean>;
 };
 
 function rpcReader(rpcUrl: string): BaseChainReader {
   const client = createPublicClient({ transport: http(rpcUrl, { timeout: 10_000 }) });
+  const eventTx = async (event: (typeof USDC_ABI)[1] | (typeof USDC_ABI)[2], usdc: string, payer: string, nonce: string): Promise<string | null> => {
+    const latest = await client.getBlockNumber();
+    const logs = await client.getLogs({
+      address: usdc as Hex,
+      event,
+      args: { authorizer: payer as Hex, nonce: nonce as Hex },
+      fromBlock: latest > LOOKBACK_BLOCKS ? latest - LOOKBACK_BLOCKS : BigInt(0),
+      toBlock: latest,
+    });
+    return logs[0]?.transactionHash ?? null;
+  };
   return {
     used: (usdc, payer, nonce) => client.readContract({ address: usdc as Hex, abi: USDC_ABI, functionName: "authorizationState", args: [payer as Hex, nonce as Hex] }),
-    async usedIn(usdc, payer, nonce) {
-      const latest = await client.getBlockNumber();
-      const logs = await client.getLogs({
-        address: usdc as Hex,
-        event: USDC_ABI[1],
-        args: { authorizer: payer as Hex, nonce: nonce as Hex },
-        fromBlock: latest > LOOKBACK_BLOCKS ? latest - LOOKBACK_BLOCKS : BigInt(0),
-        toBlock: latest,
-      });
-      return logs[0]?.transactionHash ?? null;
-    },
+    usedIn: (usdc, payer, nonce) => eventTx(USDC_ABI[1], usdc, payer, nonce),
+    canceled: async (usdc, payer, nonce) => (await eventTx(USDC_ABI[2], usdc, payer, nonce)) !== null,
   };
 }
 
 /**
  * Whether the wallet's signed authorization was used, read from USDC itself: each authorization carries a
- * one-time number, and the token records when one is spent. Null when it was not (the money has not moved);
- * "unavailable" when the chain could not be read. A used one whose transaction could not be found is still
- * a payment that went through: `tx` is null then. Read-only; never pays.
+ * one-time number, and the token records when one is spent. Null when it was not, or when the wallet cancelled
+ * it (the money has not moved); "unavailable" when the chain could not be read. The token marks a cancelled one
+ * as used too, so a used one whose transaction could not be found is a payment that went through (`tx` null)
+ * only once the chain says it was not cancelled. Read-only; never pays.
  */
 export async function findBasePayment(o: { market: MarketId; payer: string; nonce?: string | null; reader?: BaseChainReader }): Promise<{ tx: string | null } | null | "unavailable"> {
   const net = BASE_NETWORKS[o.market];
@@ -342,9 +347,11 @@ export async function findBasePayment(o: { market: MarketId; payer: string; nonc
   } catch {
     return "unavailable";
   }
+  const tx = await reader.usedIn(net.usdc, o.payer, o.nonce).catch(() => null);
+  if (tx) return { tx };
   try {
-    return { tx: (await reader.usedIn(net.usdc, o.payer, o.nonce)) || null };
+    return (await reader.canceled(net.usdc, o.payer, o.nonce)) ? null : { tx: null };
   } catch {
-    return { tx: null };
+    return "unavailable";
   }
 }
