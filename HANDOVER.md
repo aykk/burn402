@@ -46,7 +46,7 @@ The app has no AI prompts or model names, so there was nothing to move off Opus 
 
 | | Before | After |
 |---|---|---|
-| Tests | 945 passed, 4 skipped | 986 passed, 4 skipped |
+| Tests | 945 passed, 4 skipped | 987 passed, 4 skipped |
 | `npm audit` | 5 | 0 |
 | Real seller, free quote for a server | refused (400) | quoted, both providers (and one `cloud-a` GPU) |
 | Quoting, real seller, 3 free quotes (one run each) | 14.4 s | 4.7 s |

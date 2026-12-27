@@ -321,8 +321,9 @@ const PROVIDER_NAMES: Record<string, string> = { digitalocean: "DigitalOcean", r
 
 /** A provider id as its name: "vultr" is "Vultr", "cloud-a" is "Cloud A". An id with capitals already is left as it came. */
 export function providerName(id: string): string {
-  const known = PROVIDER_NAMES[id.toLowerCase()];
-  if (known) return known;
+  // The seller picks this text. Own names only: "__proto__" would otherwise find an object, which React cannot show.
+  const key = id.toLowerCase();
+  if (Object.hasOwn(PROVIDER_NAMES, key)) return PROVIDER_NAMES[key];
   if (id !== id.toLowerCase()) return id;
   return id
     .split(/[-_ ]+/)

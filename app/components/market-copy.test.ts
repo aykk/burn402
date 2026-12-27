@@ -417,4 +417,8 @@ describe("providerName", () => {
   it("writes provider ids as names", () => {
     expect(["vultr", "digitalocean", "vast", "cloud-a", "gpu-pool", "OVHcloud", ""].map(providerName)).toEqual(["Vultr", "DigitalOcean", "Vast.ai", "Cloud A", "GPU pool", "OVHcloud", ""]);
   });
+
+  it("always gives text, also for names that every object has", () => {
+    for (const id of ["__proto__", "constructor", "toString", "valueOf"]) expect(typeof providerName(id)).toBe("string");
+  });
 });
