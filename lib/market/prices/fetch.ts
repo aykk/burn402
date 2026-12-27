@@ -1,5 +1,5 @@
 import { readTextCapped } from "../read";
-import { parseAkash, parseRunpod, parseVast, parseVultr, runpodAnswered } from "./parse";
+import { parseAkash, parseRunpod, parseVast, parseVultr, runpodAnswered, vastAnsweredNone } from "./parse";
 import { SOURCE_LABELS, SOURCES, type MarketPrice, type PriceSource, type SourceStatus } from "./types";
 
 /**
@@ -14,7 +14,20 @@ export type PriceCache = { entry: { at: number; promise: Promise<MarketPrices> }
 const TIMEOUT_MS = 6_000;
 const CACHE_MS = 60_000;
 
-const VAST_QUERY = { rentable: { eq: true }, verified: { eq: true }, num_gpus: { eq: 1 }, order: [["dph_total", "asc"]], limit: 40 };
+/**
+ * Vast.ai answers with at most 64 hosts, cheapest first, and the cheapest are all small GPUs: one read never
+ * shows a 48 GB host. So the same five bands of GPU memory are read every time, whatever was asked for,
+ * and the size asked for is never sent. Bounds in GB; a band holds `from` up to, not including, `below`.
+ */
+const VAST_BANDS: { from?: number; below?: number }[] = [{ below: 20 }, { from: 20, below: 30 }, { from: 30, below: 44 }, { from: 44, below: 78 }, { from: 78 }];
+const VAST_LIMIT = 64;
+
+function vastUrl({ from, below }: { from?: number; below?: number }): string {
+  const gpu_ram = { ...(from !== undefined && { gte: from * 1024 }), ...(below !== undefined && { lt: below * 1024 }) };
+  const query = { rentable: { eq: true }, verified: { eq: true }, num_gpus: { eq: 1 }, gpu_ram, order: [["dph_total", "asc"]], limit: VAST_LIMIT };
+  return `https://console.vast.ai/api/v0/bundles/?q=${encodeURIComponent(JSON.stringify(query))}`;
+}
+
 /**
  * Per GPU type: both tiers' prices, whether RunPod offers each tier at all, and whether either has stock
  * for one GPU right now. A price with no stock behind it (RunPod lists $0.50 placeholders) is not shown.
@@ -24,18 +37,18 @@ const RUNPOD_QUERY = {
     "{ gpuTypes { id displayName memoryInGb communityPrice securePrice communitySpotPrice secureSpotPrice communityCloud secureCloud community: lowestPrice(input: { gpuCount: 1, secureCloud: false }) { stockStatus } secure: lowestPrice(input: { gpuCount: 1, secureCloud: true }) { stockStatus } } }",
 };
 
-export const PRICE_URLS: Record<PriceSource, string> = {
-  vultr: "https://api.vultr.com/v2/plans?per_page=500",
-  vast: `https://console.vast.ai/api/v0/bundles/?q=${encodeURIComponent(JSON.stringify(VAST_QUERY))}`,
-  runpod: "https://api.runpod.io/graphql",
-  akash: "https://console-api.akash.network/v1/gpu-prices",
+export const PRICE_URLS: Record<PriceSource, string[]> = {
+  vultr: ["https://api.vultr.com/v2/plans?per_page=500"],
+  vast: VAST_BANDS.map(vastUrl),
+  runpod: ["https://api.runpod.io/graphql"],
+  akash: ["https://console-api.akash.network/v1/gpu-prices"],
 };
 
 const PARSERS: Record<PriceSource, (raw: unknown) => MarketPrice[]> = { vultr: parseVultr, vast: parseVast, runpod: parseRunpod, akash: parseAkash };
 
 const UNREADABLE = "sent something this app could not read";
 /** Sources whose well-formed answer can honestly hold no prices (nothing in stock), and the note said then. */
-const EMPTY_ANSWER: Partial<Record<PriceSource, (raw: unknown) => boolean>> = { runpod: runpodAnswered };
+const EMPTY_ANSWER: Partial<Record<PriceSource, (raw: unknown) => boolean>> = { runpod: runpodAnswered, vast: vastAnsweredNone };
 const NOTHING_IN_STOCK = "has nothing in stock right now";
 
 class SourceError extends Error {}
@@ -48,11 +61,10 @@ function requestFor(source: PriceSource, signal: AbortSignal): RequestInit {
 
 type Parsers = Partial<Record<PriceSource, (raw: unknown) => MarketPrice[]>>;
 
-async function readSource(source: PriceSource, fetchImpl: typeof fetch, timeoutMs: number, parsers: Parsers): Promise<{ prices: MarketPrice[]; note: string | null }> {
-  const signal = AbortSignal.timeout(timeoutMs);
+async function readUrl(source: PriceSource, url: string, fetchImpl: typeof fetch, signal: AbortSignal, parsers: Parsers): Promise<MarketPrice[]> {
   let response: Response;
   try {
-    response = await fetchImpl(PRICE_URLS[source], requestFor(source, signal));
+    response = await fetchImpl(url, requestFor(source, signal));
   } catch {
     throw new SourceError(signal.aborted ? "did not answer in time" : "could not be reached");
   }
@@ -72,9 +84,15 @@ async function readSource(source: PriceSource, fetchImpl: typeof fetch, timeoutM
   } catch {
     throw new SourceError(UNREADABLE);
   }
-  if (Array.isArray(prices) && prices.length === 0 && EMPTY_ANSWER[source]?.(raw)) return { prices: [], note: NOTHING_IN_STOCK };
-  if (!Array.isArray(prices) || prices.length === 0) throw new SourceError(UNREADABLE);
-  return { prices, note: null };
+  if (!Array.isArray(prices) || (prices.length === 0 && !EMPTY_ANSWER[source]?.(raw))) throw new SourceError(UNREADABLE);
+  return prices;
+}
+
+/** Every URL of a source, together. One that fails fails the source: a part of its prices could name the wrong cheapest. */
+async function readSource(source: PriceSource, fetchImpl: typeof fetch, timeoutMs: number, parsers: Parsers): Promise<{ prices: MarketPrice[]; note: string | null }> {
+  const signal = AbortSignal.timeout(timeoutMs);
+  const prices = (await Promise.all(PRICE_URLS[source].map((url) => readUrl(source, url, fetchImpl, signal, parsers)))).flat();
+  return { prices, note: prices.length === 0 ? NOTHING_IN_STOCK : null };
 }
 
 async function fetchAll(fetchImpl: typeof fetch, timeoutMs: number, now: () => number, parsers: Parsers): Promise<MarketPrices> {

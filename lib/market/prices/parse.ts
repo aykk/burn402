@@ -101,6 +101,11 @@ export function parseVast(raw: unknown): MarketPrice[] {
   return out;
 }
 
+/** A Vast.ai answer that is well formed and lists no host at all: nothing to rent, not something unreadable. */
+export function vastAnsweredNone(raw: unknown): boolean {
+  return isObj(raw) && Array.isArray(raw.offers) && raw.offers.length === 0;
+}
+
 const RUNPOD_TIERS = [
   { price: "communityPrice", spot: "communitySpotPrice", offered: "communityCloud", stock: "community", other: "securePrice", note: "RunPod community cloud" },
   { price: "securePrice", spot: "secureSpotPrice", offered: "secureCloud", stock: "secure", other: "communityPrice", note: "RunPod secure cloud" },

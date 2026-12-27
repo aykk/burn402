@@ -185,7 +185,7 @@ Owner asked to close the gap between "one seller's price list" and "the best rat
 
 Sources (verified live 2026-11-25, all plain GET/POST with no key; fixed URLs; nothing about the owner is sent):
 - Vultr direct: `GET https://api.vultr.com/v2/plans?per_page=500` → `plans[]` with `id, vcpu_count, ram` (MB), `hourly_cost, hourly_cost_preemptible, gpu_type, gpu_vram_gb, locations[]`.
-- Vast.ai marketplace: `GET https://console.vast.ai/api/v0/bundles/?q=<json>` with `{"rentable":{"eq":true},"verified":{"eq":true},"num_gpus":{"eq":1},"order":[["dph_total","asc"]],"limit":40}` → `offers[]` with `gpu_name, gpu_ram` (MB), `cpu_cores_effective, cpu_ram` (MB), `dph_total` ($/h on demand), `min_bid` ($/h interruptible), `geolocation, reliability2`.
+- Vast.ai marketplace: `GET https://console.vast.ai/api/v0/bundles/?q=<json>` with `{"rentable":{"eq":true},"verified":{"eq":true},"num_gpus":{"eq":1},"gpu_ram":{"gte":…,"lt":…},"order":[["dph_total","asc"]],"limit":64}`, read in the same five fixed bands of GPU memory every time (under 20, 20–30, 30–44, 44–78, 78 GB and up), because one answer holds at most 64 hosts, the cheapest and smallest first → `offers[]` with `gpu_name, gpu_ram` (MB), `cpu_cores_effective, cpu_ram` (MB), `dph_total` ($/h on demand), `min_bid` ($/h interruptible), `geolocation, reliability2`.
 - RunPod direct: `POST https://api.runpod.io/graphql` body `{"query":"{ gpuTypes { id displayName memoryInGb communityPrice securePrice communitySpotPrice secureSpotPrice } }"}` → `data.gpuTypes[]` (prices in $/h; 0 or null = not offered).
 - Akash: `GET https://console-api.akash.network/v1/gpu-prices` → `models[]` with `vendor, model, ram` ("40Gi"), `availability{total,available}`, `price{currency,min,max,avg,...}` ($/h).
 
