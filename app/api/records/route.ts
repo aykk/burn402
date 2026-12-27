@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { parseRootKeys } from "@/lib/ans";
+import { isAnsError, logDidNotAnswer, parseRootKeys } from "@/lib/ans";
 import { APP_NAME, CONVERSATION_SCHEMA, recordReader, SCHEMA, TRANSACTION_SCHEMA, TRANSACTION_TYP, TurboGateway, type Network } from "@/lib/anchor";
 import { getRuntime } from "@/lib/demo/session";
 import { withoutPaths } from "@/lib/demo/snapshot";
@@ -18,7 +18,8 @@ const EXPLORER: { [K in Network]: (id: string) => string | null } = {
   testnet: () => null,
 };
 
-type Step = { name: string; ok: boolean; detail: string };
+/** `unreachable`: the check could not run because the identity log gave no answer. Set here only, never from a record's text. */
+type Step = { name: string; ok: boolean; detail: string; unreachable?: true };
 
 const BREACH_ENGLISH: { [mode: string]: string } = {
   SIGNATURE_INVALID: "used a budget it had not been given",
@@ -156,6 +157,16 @@ export async function GET(request: Request) {
   return Response.json(body);
 }
 
+/** The signer's keys, as `resolveKeys` gives them, except that a log that gave no answer is an error and not "no such key". */
+async function keysOrNoAnswer(directory: Awaited<ReturnType<typeof getRuntime>>["directory"], iss: string) {
+  try {
+    return (await directory.resolve(iss)).keys;
+  } catch (error) {
+    if (isAnsError(error) && !logDidNotAnswer(error)) return [];
+    throw error;
+  }
+}
+
 async function load(network: Network, fqdn: string | null): Promise<{ status: number; body: unknown }> {
   const search = new TurboGateway({ network });
   const rootKeys = parseRootKeys(readFileSync(join(process.cwd(), "config", "ans", "tl-root-keys.txt"), "utf8"));
@@ -233,12 +244,13 @@ async function load(network: Network, fqdn: string | null): Promise<{ status: nu
           steps.push({ name: "transaction record", ok: Boolean(body.jws), detail: body.jws ? "signed record attached" : "no signature attached" });
           if (body.jws) {
             const rt = await getRuntime();
-            const checkedJws = await verifyJws(fromCompact(body.jws), (iss) => rt.directory.resolveKeys(iss), TRANSACTION_TYP);
+            const checkedJws = await verifyJws(fromCompact(body.jws), (iss) => keysOrNoAnswer(rt.directory, iss), TRANSACTION_TYP);
             verified = true;
             steps.push({ name: "signature", ok: true, detail: `signed by ${checkedJws.iss}, key sealed in the ANS transparency log` });
           }
         } catch (error) {
-          steps.push({ name: step, ok: false, detail: withoutPaths((error as Error).message) });
+          if (logDidNotAnswer(error)) steps.push({ name: step, ok: false, detail: "the identity log did not answer, so the signer could not be looked up", unreachable: true });
+          else steps.push({ name: step, ok: false, detail: withoutPaths((error as Error).message) });
         }
         return {
           id: item.id,

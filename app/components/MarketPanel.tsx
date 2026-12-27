@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { MarketRunView } from "@/lib/market/run";
 import { ActionError, type Post } from "./ActionError";
 import { ApprovalBar } from "./ApprovalBar";
+import { Guard, RunControls } from "./Fallback";
 import { RevokeApproval } from "./RevokeApproval";
 import { MachinePanel, type Send } from "./MachinePanel";
 import { MarketPrices } from "./MarketPrices";
@@ -82,6 +83,9 @@ const ENDED = new Set<MarketRunView["phase"]>(["released", "failed", "refused"])
 const PRICES_PENDING = new Set<MarketRunView["phase"]>(["scanning", "choosing", "quoting", "approval"]);
 /** Refusals whose detail only repeats the end sentence above it. */
 const SAID_ALREADY = new Set(["CANCELLED", "STOPPED", "NOTHING_FITS"]);
+
+/** Changes when the run moves on, not on every poll: a part that failed to show is tried again then. */
+export const step = (run: MarketRunView): string => `${run.id}:${run.phase}`;
 
 /** Where focus goes once the control that was pressed has gone: the machine block after Pay, the end heading after Cancel or Destroy. */
 export type FocusNext = "machine" | "heading" | null;
@@ -173,18 +177,21 @@ export function MarketPanel({
   const heading = ended ? ended.title : endedUndestroyed(run) ? "Rental over" : PHASE_HEADING[run.phase];
   // Once the money is out, the table is history: the lead line stays and the table opens on request.
   const prices = (
-    <MarketPrices
-      key={run.id}
-      prices={run.prices}
-      loading={run.prices === null && PRICES_PENDING.has(run.phase)}
-      heading="h3"
-      foldable={run.payment !== null}
-    />
+    <Guard key={run.id} what="The price table" resetKey={step(run)} note="The rental isn't affected.">
+      <MarketPrices
+        prices={run.prices}
+        loading={run.prices === null && PRICES_PENDING.has(run.phase)}
+        heading="h3"
+        foldable={run.payment !== null}
+      />
+    </Guard>
   );
 
   return (
     <div className="space-y-6">
-      <StageRow run={run} />
+      <Guard what="The progress row" resetKey={step(run)} note="The rental isn't affected.">
+        <StageRow run={run} />
+      </Guard>
 
       <div>
         <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
@@ -234,7 +241,16 @@ export function MarketPanel({
 
       {/* What the owner must act on comes before the evidence: Pay, the payment on its way, then the machine and
           Destroy now. The tables under them can grow as prices land without moving any of these buttons. */}
-      {run.phase === "approval" && <ApprovalBar run={run} walletReady={walletReady[run.market]} post={post} onFocusNext={setFocusNext} />}
+      {run.phase === "approval" && (
+        <Guard
+          what="The payment"
+          resetKey={step(run)}
+          note="Without the amount on screen there is no Pay button, and nothing is paid unless you press it."
+          controls={<RunControls run={run} send={send} />}
+        >
+          <ApprovalBar run={run} walletReady={walletReady[run.market]} post={post} onFocusNext={setFocusNext} />
+        </Guard>
+      )}
 
       {run.phase === "paying" && !run.payment && run.approval && (
         <p className="border-l-2 border-foreground pl-3 text-foreground tabular-nums">
@@ -243,12 +259,20 @@ export function MarketPanel({
         </p>
       )}
 
-      <MachinePanel run={run} nowMs={nowMs} send={send} headingRef={machineHeadingRef} onFocusNext={setFocusNext} />
+      <Guard what="The machine's details" resetKey={step(run)} controls={<RunControls run={run} send={send} />}>
+        <MachinePanel run={run} nowMs={nowMs} send={send} headingRef={machineHeadingRef} onFocusNext={setFocusNext} />
+      </Guard>
 
       {/* A wallet-funded run that ended without a confirmed payment may have left an approval behind. */}
-      {run.wallet && run.walletApproved && run.spent !== "paid" && (run.phase === "failed" || run.phase === "refused" || run.phase === "released") && <RevokeApproval key={run.id} run={run} />}
+      {run.wallet && run.walletApproved && run.spent !== "paid" && (run.phase === "failed" || run.phase === "refused" || run.phase === "released") && (
+        <Guard key={run.id} what="The button that takes back your wallet's approval" note="Your wallet can also remove it.">
+          <RevokeApproval run={run} />
+        </Guard>
+      )}
 
-      <OffersTable run={run} />
+      <Guard what="The table of plans" resetKey={step(run)} note="The rental isn't affected.">
+        <OffersTable run={run} />
+      </Guard>
 
       {prices}
 

@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Nav } from "@/app/nav";
 import { ActionError, failureMessage } from "@/app/components/ActionError";
 import { AttemptLedger, type Attempt, type PlannedAttempt } from "@/app/components/AttemptLedger";
+import { Guard } from "@/app/components/Fallback";
 import { usd2 } from "@/app/components/format";
 import { colonCase } from "@/app/components/market-copy";
 import { BTN_PRIMARY } from "@/app/components/ui";
@@ -92,7 +93,9 @@ export default function OverspendPage() {
           )}
         </div>
         {/* The test's own sentences carry exact amounts ("$0.010382"); the ledger shows them as they are. */}
-        <AttemptLedger plan={PLAN} attempts={result && !running ? result.attempts.map(toRow) : null} running={running} exact />
+        <Guard what="The results" resetKey={running ? "running" : "still"} note="Run the test again to see them.">
+          <AttemptLedger plan={PLAN} attempts={result && !running ? result.attempts.map(toRow) : null} running={running} exact />
+        </Guard>
       </section>
     </main>
   );

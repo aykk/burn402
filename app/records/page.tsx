@@ -2,6 +2,7 @@
 
 import { Nav } from "@/app/nav";
 import { UNREACHABLE, UNREADABLE } from "@/app/components/ActionError";
+import { Guard } from "@/app/components/Fallback";
 import { isUnreachable } from "../components/verify-state";
 import { Segmented } from "@/app/components/Segmented";
 import { solscanUrlForCluster } from "@/app/components/market-copy";
@@ -10,7 +11,7 @@ import { usdPaid } from "@/app/components/record-words";
 import { BTN, INPUT, MONO, TEXT_BTN } from "@/app/components/ui";
 import { useEffect, useState } from "react";
 
-type Step = { name: string; ok: boolean; detail: string };
+type Step = { name: string; ok: boolean; detail: string; unreachable?: boolean };
 type Outcome = { label: string; tone: "good" | "bad" | "warn" };
 
 type Record = {
@@ -125,6 +126,131 @@ function when(seconds: number | null): string | null {
   if (seconds === null || !Number.isFinite(seconds)) return null;
   const at = new Date(seconds * 1000);
   return `${at.toISOString().slice(0, 10)} ${at.toISOString().slice(11, 19)} UTC`;
+}
+
+/** One record. Its text comes from a public store anyone can write to, so each row stands or falls alone. */
+function RecordRow({ r, production, onCheckAgain }: { r: Record; production: boolean; onCheckAgain: () => void }) {
+  const check = checkOf(r);
+  const unchecked = check.state === "unchecked";
+  // A verdict whose record never arrived has no verdict to report; the route's defaults would read as a pass.
+  const noVerdict = r.kind === "verdict" && !r.steps.some((s) => s.name === "verdict signature" && s.ok);
+  const headline = unchecked && noVerdict ? "verdict could not be read from the gateway" : r.headline;
+  // An outcome is only shown as settled once its check has run. Unchecked: muted, and said so.
+  // A conversation's outcome is its verification, so a failed one reads as failed, not "could not be checked".
+  // A transaction's outcome still comes from its tags, so it stays, muted, over "Couldn't check".
+  const outcomeText = unchecked
+    ? r.kind === "transaction"
+      ? outcomeLabel(r)
+      : "Not confirmed yet"
+    : r.kind === "conversation" && check.state === "invalid"
+      ? "Failed verification"
+      : outcomeLabel(r);
+  const tone = unchecked ? "var(--muted)" : TONE[r.outcome.tone];
+  // One red per row: a failed check is red unless the outcome beside it is already red.
+  const outcomeRed = !unchecked && r.outcome.tone === "bad";
+  return (
+    <article
+      className="grid gap-y-1.5 border-b border-rule py-[14px] lg:grid-cols-[96px_minmax(0,1fr)_180px_150px] lg:gap-x-6 lg:gap-y-2"
+    >
+      <div className="text-[12px] leading-5 text-muted">{KIND[r.kind] ?? r.kind}</div>
+      <div className="min-w-0">
+        <div className="font-medium text-foreground">{sentence(moneyCopy(headline))}</div>
+        {r.reason && <div className="text-muted">{sentence(moneyCopy(r.reason))}</div>}
+        {/* Where it comes from: ids are shortened, with the whole one in the title and behind the link. */}
+        <div className="mt-1 flex flex-wrap items-baseline gap-x-4 gap-y-1 text-[12px] leading-4 text-muted">
+          {r.subject && <span className={`break-all ${MONO}`}>{shortAgent(r.subject)}</span>}
+          {r.paymentTx &&
+            (() => {
+              const href = solscanUrlForCluster(r.paymentTx, r.paymentCluster);
+              const text = (
+                <>
+                  Payment <span className="font-mono">{shortId(r.paymentTx)}</span>
+                </>
+              );
+              return href ? (
+                <a href={href} target="_blank" rel="noreferrer" title={r.paymentTx}>
+                  {text}
+                </a>
+              ) : (
+                <span title={r.paymentTx}>{text}</span>
+              );
+            })()}
+          <a href={r.rawUrl} target="_blank" rel="noreferrer" title={r.id}>
+            Raw record <span className="font-mono">{shortId(r.id)}</span>
+          </a>
+          {r.explorerUrl && (
+            <a href={r.explorerUrl} target="_blank" rel="noreferrer">
+              Explorer
+            </a>
+          )}
+        </div>
+      </div>
+      <div>
+        <div
+          className="font-medium"
+          style={{ color: tone }}
+          title={unchecked && r.kind === "transaction" ? "From the record's tags; not confirmed until its signed record can be checked" : undefined}
+        >
+          {outcomeText}
+        </div>
+        {check.state === "verified" && <div className="text-[12px] leading-4 text-ok">Verified</div>}
+        {check.state === "invalid" && (
+          <div className={`text-[12px] leading-4 font-medium ${outcomeRed ? "text-foreground" : "text-bad"}`}>{check.label}</div>
+        )}
+        {check.state === "unchecked" && (
+          <div className="flex flex-wrap items-baseline gap-x-3 text-[12px] leading-4">
+            <span
+              className="text-muted"
+              title={check.step ? `${stepName(check.step.name)}: ${stepDetail(check.step)}` : "The check did not finish"}
+            >
+              Couldn&apos;t check
+            </span>
+            <button type="button" className={TEXT_BTN} onClick={onCheckAgain}>
+              Check again
+            </button>
+          </div>
+        )}
+      </div>
+      <div className="text-[12px] leading-5 text-muted tabular-nums lg:text-right">
+        {when(r.issuedAt) ?? when(r.anchoredAt) ?? "Date not on record"}
+      </div>
+      <div className="min-w-0 text-[12px] leading-4 lg:col-span-3 lg:col-start-2">
+        <details className="group">
+          <summary className="flex w-fit cursor-pointer list-none items-baseline gap-1.5 text-muted hover:text-foreground [&::-webkit-details-marker]:hidden">
+            <span aria-hidden className="inline-block w-3 text-center text-foreground">
+              <span className="group-open:hidden">+</span>
+              <span className="hidden group-open:inline">−</span>
+            </span>
+            <span>
+              <span className="group-open:hidden">Show</span>
+              <span className="hidden group-open:inline">Hide</span> what was checked
+            </span>
+          </summary>
+          <div className="mt-2 grid grid-cols-1 gap-y-1 border-l-2 border-rule pl-3 sm:grid-cols-[140px_minmax(0,1fr)] sm:gap-x-4">
+            {r.steps.map((s) => (
+              <div key={s.name} className="contents">
+                <div className="text-foreground">{stepName(s.name)}</div>
+                <div className="mb-1 min-w-0 break-words text-muted sm:mb-0">
+                  {!s.ok &&
+                    (isUnreachable(s) ? (
+                      <span className="mr-2 font-medium text-foreground">Couldn&apos;t check</span>
+                    ) : (
+                      <span className="mr-2 font-medium text-bad">Failed</span>
+                    ))}
+                  <Detail text={stepDetail(s)} />
+                </div>
+              </div>
+            ))}
+            <div className="mt-1 text-foreground">Run it yourself</div>
+            <div className="min-w-0 break-all font-mono text-muted sm:mt-1">
+              npm run burn402 -- verify {r.id}
+              {production ? " --network production" : ""}
+            </div>
+          </div>
+        </details>
+      </div>
+    </article>
+  );
 }
 
 export default function RecordsPage() {
@@ -322,130 +448,11 @@ export default function RecordsPage() {
                 </button>
               </div>
             ))}
-          {shown.map((r) => {
-            const check = checkOf(r);
-            const unchecked = check.state === "unchecked";
-            // A verdict whose record never arrived has no verdict to report; the route's defaults would read as a pass.
-            const noVerdict = r.kind === "verdict" && !r.steps.some((s) => s.name === "verdict signature" && s.ok);
-            const headline = unchecked && noVerdict ? "verdict could not be read from the gateway" : r.headline;
-            // An outcome is only shown as settled once its check has run. Unchecked: muted, and said so.
-            // A conversation's outcome is its verification, so a failed one reads as failed, not "could not be checked".
-            // A transaction's outcome still comes from its tags, so it stays, muted, over "Couldn't check".
-            const outcomeText = unchecked
-              ? r.kind === "transaction"
-                ? outcomeLabel(r)
-                : "Not confirmed yet"
-              : r.kind === "conversation" && check.state === "invalid"
-                ? "Failed verification"
-                : outcomeLabel(r);
-            const tone = unchecked ? "var(--muted)" : TONE[r.outcome.tone];
-            // One red per row: a failed check is red unless the outcome beside it is already red.
-            const outcomeRed = !unchecked && r.outcome.tone === "bad";
-            return (
-              <article
-                key={r.id}
-                className="grid gap-y-1.5 border-b border-rule py-[14px] lg:grid-cols-[96px_minmax(0,1fr)_180px_150px] lg:gap-x-6 lg:gap-y-2"
-              >
-                <div className="text-[12px] leading-5 text-muted">{KIND[r.kind] ?? r.kind}</div>
-                <div className="min-w-0">
-                  <div className="font-medium text-foreground">{sentence(moneyCopy(headline))}</div>
-                  {r.reason && <div className="text-muted">{sentence(moneyCopy(r.reason))}</div>}
-                  {/* Where it comes from: ids are shortened, with the whole one in the title and behind the link. */}
-                  <div className="mt-1 flex flex-wrap items-baseline gap-x-4 gap-y-1 text-[12px] leading-4 text-muted">
-                    {r.subject && <span className={`break-all ${MONO}`}>{shortAgent(r.subject)}</span>}
-                    {r.paymentTx &&
-                      (() => {
-                        const href = solscanUrlForCluster(r.paymentTx, r.paymentCluster);
-                        const text = (
-                          <>
-                            Payment <span className="font-mono">{shortId(r.paymentTx)}</span>
-                          </>
-                        );
-                        return href ? (
-                          <a href={href} target="_blank" rel="noreferrer" title={r.paymentTx}>
-                            {text}
-                          </a>
-                        ) : (
-                          <span title={r.paymentTx}>{text}</span>
-                        );
-                      })()}
-                    <a href={r.rawUrl} target="_blank" rel="noreferrer" title={r.id}>
-                      Raw record <span className="font-mono">{shortId(r.id)}</span>
-                    </a>
-                    {r.explorerUrl && (
-                      <a href={r.explorerUrl} target="_blank" rel="noreferrer">
-                        Explorer
-                      </a>
-                    )}
-                  </div>
-                </div>
-                <div>
-                  <div
-                    className="font-medium"
-                    style={{ color: tone }}
-                    title={unchecked && r.kind === "transaction" ? "From the record's tags; not confirmed until its signed record can be checked" : undefined}
-                  >
-                    {outcomeText}
-                  </div>
-                  {check.state === "verified" && <div className="text-[12px] leading-4 text-ok">Verified</div>}
-                  {check.state === "invalid" && (
-                    <div className={`text-[12px] leading-4 font-medium ${outcomeRed ? "text-foreground" : "text-bad"}`}>{check.label}</div>
-                  )}
-                  {check.state === "unchecked" && (
-                    <div className="flex flex-wrap items-baseline gap-x-3 text-[12px] leading-4">
-                      <span
-                        className="text-muted"
-                        title={check.step ? `${stepName(check.step.name)}: ${stepDetail(check.step)}` : "The check did not finish"}
-                      >
-                        Couldn&apos;t check
-                      </span>
-                      <button type="button" className={TEXT_BTN} onClick={() => setAttempt((a) => a + 1)}>
-                        Check again
-                      </button>
-                    </div>
-                  )}
-                </div>
-                <div className="text-[12px] leading-5 text-muted tabular-nums lg:text-right">
-                  {when(r.issuedAt) ?? when(r.anchoredAt) ?? "Date not on record"}
-                </div>
-                <div className="min-w-0 text-[12px] leading-4 lg:col-span-3 lg:col-start-2">
-                  <details className="group">
-                    <summary className="flex w-fit cursor-pointer list-none items-baseline gap-1.5 text-muted hover:text-foreground [&::-webkit-details-marker]:hidden">
-                      <span aria-hidden className="inline-block w-3 text-center text-foreground">
-                        <span className="group-open:hidden">+</span>
-                        <span className="hidden group-open:inline">−</span>
-                      </span>
-                      <span>
-                        <span className="group-open:hidden">Show</span>
-                        <span className="hidden group-open:inline">Hide</span> what was checked
-                      </span>
-                    </summary>
-                    <div className="mt-2 grid grid-cols-1 gap-y-1 border-l-2 border-rule pl-3 sm:grid-cols-[140px_minmax(0,1fr)] sm:gap-x-4">
-                      {r.steps.map((s) => (
-                        <div key={s.name} className="contents">
-                          <div className="text-foreground">{stepName(s.name)}</div>
-                          <div className="mb-1 min-w-0 break-words text-muted sm:mb-0">
-                            {!s.ok &&
-                              (isUnreachable(s) ? (
-                                <span className="mr-2 font-medium text-foreground">Couldn&apos;t check</span>
-                              ) : (
-                                <span className="mr-2 font-medium text-bad">Failed</span>
-                              ))}
-                            <Detail text={stepDetail(s)} />
-                          </div>
-                        </div>
-                      ))}
-                      <div className="mt-1 text-foreground">Run it yourself</div>
-                      <div className="min-w-0 break-all font-mono text-muted sm:mt-1">
-                        npm run burn402 -- verify {r.id}
-                        {data.network === "production" ? " --network production" : ""}
-                      </div>
-                    </div>
-                  </details>
-                </div>
-              </article>
-            );
-          })}
+          {shown.map((r) => (
+            <Guard key={r.id} what={`Record ${shortId(r.id)}`} resetKey={String(attempt)} note="The others aren't affected.">
+              <RecordRow r={r} production={data.network === "production"} onCheckAgain={() => setAttempt((a) => a + 1)} />
+            </Guard>
+          ))}
         </div>
       )}
     </main>

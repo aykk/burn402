@@ -87,6 +87,8 @@ npm run dev                        # http://127.0.0.1:3000
 
 `npm run demo` does the ANS, registration and dev-server steps in one go.
 
+`npm run ready` says in plain words what is set up on this computer and what is missing: wallets and what they hold, the seller, the identity services, the record store and the tunnel program. It only reads, never pays and never shows a key. To run a production build yourself, use `BURN402_TEST_SELLER=1 npm start`; without the setting the test market is off.
+
 `npm test` runs the unit suite. `npm run wallet:test` pays for a test-market rental from a stand-in wallet on devnet, through the running app (the stand-in wallet in `.burn402/keys/standin-wallet.json` needs 0.005 devnet SOL). `npm run test:live` checks ANS, Arweave and the real seller with free calls only (no payment). `npm run market:sweep -- --market test|real` lists, and on the test market destroys, every machine your wallet owns.
 
 By default the app only answers on `127.0.0.1:3000` and `localhost:3000`.

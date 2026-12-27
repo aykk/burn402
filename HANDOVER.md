@@ -39,6 +39,14 @@ Branch `upgrade-2026-12`, made from `x402-market` (`631805f`). Local only, nothi
     - The price table no longer cuts off its last column, and hides "Exact price" when nothing was quoted.
     - The overspend result is a short headline with the detail below. Repeated sentences and links are gone.
     - Keyboard users get a "Skip to the page" link, and each page has its own browser-tab title.
+11. **A display crash no longer takes the buttons with it** (`app/components/Fallback.tsx`, `rescue.ts`). If a table, the machine
+    panel or a record fails to draw, only that part is replaced by a short message with "Try again". Cancel and
+    Destroy now stay. If the approval box itself fails there is no Pay button, because the amount is not on screen. New:
+    an error page and a "There is no page here" page.
+12. **`npm run ready`** says in a few seconds what works on this computer and what is missing (wallets, sellers, record services,
+    tunnel program, the running app). It only reads.
+13. **Records say "Couldn't check" when the identity log is off**, with "Check again". Before, they said in red that the signer
+    was not in the log. A record is still never shown as verified without the log.
 
 The app has no AI prompts or model names, so there was nothing to move off Opus 5.5.
 
@@ -46,7 +54,7 @@ The app has no AI prompts or model names, so there was nothing to move off Opus 
 
 | | Before | After |
 |---|---|---|
-| Tests | 945 passed, 4 skipped | 987 passed, 4 skipped |
+| Tests | 945 passed, 4 skipped | 1003 passed, 4 skipped |
 | `npm audit` | 5 | 0 |
 | Real seller, free quote for a server | refused (400) | quoted, both providers (and one `cloud-a` GPU) |
 | Quoting, real seller, 3 free quotes (one run each) | 14.4 s | 4.7 s |
@@ -68,11 +76,16 @@ The app has no AI prompts or model names, so there was nothing to move off Opus 
 - The `visitor` variant of the wallet test was not run: it needs `npm run public`, which puts the app on the internet.
 - The "on Base" wording was not seen in the browser (it needs an Ethereum wallet connected).
 - The old records list with an error was seen in the browser with a faked answer, and is covered by route tests.
+- The crash fallback for the list of open purchases was not seen in the browser (the same code was, in five other places).
 - The new design was not seen for a run that failed, nor for real-money and visitor-wallet runs past the form.
 
 Checked on 2026-12-27, in the browser at phone, tablet and desktop widths: a test-market rental (approve, machine ready,
 destroy), a refused run, Compare prices, Records, and the overspend test (5 of 5 blocked). No text on the three pages was
 under 4.5:1 contrast in the states measured.
+
+Also on 2026-12-27: crashes forced on purpose in the approval box, price table, machine panel, whole market panel, a record
+and a whole page (Cancel and Destroy now worked afterwards), and one test-market rental in the production build (approve, pay on
+devnet, destroy). `npm start` needs `BURN402_TEST_SELLER=1` for the test market; `npm run public` sets it.
 
 Checked on 2026-12-26: a full test-market rental in the browser with three quotes at a time (approve, pay on devnet, machine
 ready, destroy), the overspend test (5 of 5 blocked), and the wallet test, both the full rental and `revoke`.

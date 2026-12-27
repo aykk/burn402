@@ -14,6 +14,7 @@
     "wallet:test": "tsx scripts/wallet-test.ts",
     "wallet:test:base": "tsx scripts/wallet-test-base.ts",
     "burn402": "tsx cli/burn402.ts",
+    "ready": "tsx scripts/ready.ts",
     "demo": "tsx scripts/demo.ts",
     "public": "bash scripts/public.sh",
     "public:stop": "bash scripts/public-stop.sh"

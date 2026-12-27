@@ -3,10 +3,30 @@
 import { useRef, useState } from "react";
 import type { OpenPurchase } from "@/lib/market/journal";
 import { ActionError } from "./ActionError";
+import { Guard } from "./Fallback";
 import { clock } from "./format";
 import type { Send } from "./MachinePanel";
 import { MARKET_NAME, sentence } from "./market-copy";
 import { BTN, MONO } from "./ui";
+
+/** What happened and when. Kept apart from the buttons, so a detail that cannot be shown never takes Destroy with it. */
+function PurchaseDetails({ p }: { p: OpenPurchase }) {
+  return (
+    <>
+      <p className="max-w-[72ch] text-foreground">{p.what}</p>
+      <p className="text-[12px] leading-4 text-muted">
+        {MARKET_NAME[p.market]}, last recorded at {clock(p.at).slice(0, 5)} UTC
+        {p.overspendTest ? ". Made by the overspend test, not by you." : ""}
+        {p.tx && (
+          <>
+            {" "}
+            Transaction <span className={MONO} title={p.tx}>{`${p.tx.slice(0, 4)}…${p.tx.slice(-4)}`}</span>
+          </>
+        )}
+      </p>
+    </>
+  );
+}
 
 function Purchase({ p, send, onDone }: { p: OpenPurchase; send: Send; onDone: () => void }) {
   const [busy, setBusy] = useState<"destroy" | "dismiss" | null>(null);
@@ -37,17 +57,9 @@ function Purchase({ p, send, onDone }: { p: OpenPurchase; send: Send; onDone: ()
 
   return (
     <li className="space-y-2">
-      <p className="max-w-[72ch] text-foreground">{p.what}</p>
-      <p className="text-[12px] leading-4 text-muted">
-        {MARKET_NAME[p.market]}, last recorded at {clock(p.at).slice(0, 5)} UTC
-        {p.overspendTest ? ". Made by the overspend test, not by you." : ""}
-        {p.tx && (
-          <>
-            {" "}
-            Transaction <span className={MONO} title={p.tx}>{`${p.tx.slice(0, 4)}…${p.tx.slice(-4)}`}</span>
-          </>
-        )}
-      </p>
+      <Guard what="The details of this purchase" resetKey={p.lastEvent}>
+        <PurchaseDetails p={p} />
+      </Guard>
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         {canDestroy && (
           <button className={BTN} disabled={busy !== null} onClick={() => void act("destroy")}>
