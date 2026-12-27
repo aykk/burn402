@@ -152,10 +152,11 @@ export default function RecordsPage() {
     fetch("/api/demo/state", { cache: "no-store" })
       .then((r) => r.json())
       .then((b: { network?: string }) => {
-        if (!cancelled) setNetwork(b.network === "testnet" ? "testnet" : "production");
+        // a network picked while this was on its way stays picked
+        if (!cancelled) setNetwork((picked) => picked ?? (b.network === "testnet" ? "testnet" : "production"));
       })
       .catch(() => {
-        if (!cancelled) setNetwork("production");
+        if (!cancelled) setNetwork((picked) => picked ?? "production");
       });
     return () => {
       cancelled = true;
@@ -179,7 +180,8 @@ export default function RecordsPage() {
             title: "Couldn't read the records from Arweave",
             detail: `Arweave's gateway didn't answer (${body.error ?? `HTTP ${res.status}`}). This is usually brief; try again in a moment.`,
           });
-          setData(keepSameNetwork);
+          // the site may still hold an older list; it is shown under the message, with its date
+          setData(body.records?.length ? body : keepSameNetwork);
         } else {
           setData(body);
         }
@@ -238,7 +240,7 @@ export default function RecordsPage() {
           {data?.gatewayUrl && (
             <p className="text-[12px] leading-4 text-muted">
               Read through <span className="font-mono">{data.gatewayUrl.replace(/^https?:\/\//, "")}</span>
-              {typeof data.readAt === "number" && <> at {new Date(data.readAt).toISOString().slice(11, 16)} UTC</>}
+              {typeof data.readAt === "number" && <> at {when(data.readAt / 1000)}</>}
             </p>
           )}
         </div>
@@ -291,7 +293,7 @@ export default function RecordsPage() {
             <p className="font-medium text-bad">{failure.title}</p>
             <p className="mt-1 max-w-[64ch] text-muted">
               {failure.detail}
-              {data?.records ? " The list below is from the last read." : ""}
+              {data?.records ? ` The list below is from the last read${data.readAt ? `, ${when(data.readAt / 1000)}` : ""}.` : ""}
             </p>
           </div>
           <button type="button" className={BTN} onClick={() => setAttempt((a) => a + 1)}>
@@ -301,7 +303,7 @@ export default function RecordsPage() {
       )}
       {data?.records && !loading && (
         <div className="pb-4">
-          {shown.length === 0 && <div className="pt-4 text-muted">Nothing matches those filters.</div>}
+          {shown.length === 0 && <div className="pt-4 text-muted">{records.length === 0 ? "No records here yet." : "Nothing matches those filters."}</div>}
           {shown.map((r) => {
             const check = checkOf(r);
             const unchecked = check.state === "unchecked";

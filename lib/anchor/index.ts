@@ -25,6 +25,7 @@ export {
   type ArweaveTag,
   type Network,
 } from "./arweave";
+export { recordReader } from "./reader";
 export { anchorTransaction, TRANSACTION_SCHEMA, TRANSACTION_TYP, transactionTags, type SignedTransaction } from "./transactions";
 export {
   anchorConversation,

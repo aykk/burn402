@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseRootKeys } from "@/lib/ans";
-import { APP_NAME, CONVERSATION_SCHEMA, SCHEMA, TRANSACTION_SCHEMA, TRANSACTION_TYP, TurboGateway, type Network } from "@/lib/anchor";
+import { APP_NAME, CONVERSATION_SCHEMA, recordReader, SCHEMA, TRANSACTION_SCHEMA, TRANSACTION_TYP, TurboGateway, type Network } from "@/lib/anchor";
 import { getRuntime } from "@/lib/demo/session";
 import { withoutPaths } from "@/lib/demo/snapshot";
 import { accessVerdict, headersOf } from "@/lib/market/access";
@@ -80,7 +80,8 @@ type StoredRecord = {
  * Reading and re-checking every record is slow, and Arweave's gateway is sometimes slower or down. So one
  * answer per network (and agent) is kept and shared by everyone asking: it is served at once while it is
  * under a minute old, and after that it is still served at once while a fresh read runs behind it. A
- * failed read never replaces a good answer; only the very first read makes anyone wait.
+ * failed read never replaces a good answer; only the first read, or the first in six hours, makes anyone wait.
+ * If that read fails, the last good list is still sent, along with the error and the time it was read.
  */
 const FRESH_MS = 60_000;
 const KEEP_MS = 6 * 60 * 60_000;
@@ -150,12 +151,13 @@ export async function GET(request: Request) {
   if (good) return Response.json(good.answer.body);
   // A failed read is answered with 200 and an `error` field, which the page shows as "couldn't read". A 502
   // or 504 here would be replaced by the tunnel's own error page, and the page would get HTML it cannot read.
-  const { body } = await held.reading;
+  const { status, body } = await held.reading;
+  if (status !== 200 && held.good) return Response.json({ ...(held.good.answer.body as object), error: (body as { error?: string }).error });
   return Response.json(body);
 }
 
 async function load(network: Network, fqdn: string | null): Promise<{ status: number; body: unknown }> {
-  const gateway = new TurboGateway({ network });
+  const search = new TurboGateway({ network });
   const rootKeys = parseRootKeys(readFileSync(join(process.cwd(), "config", "ans", "tl-root-keys.txt"), "utf8"));
 
   const subjectTag = fqdn ? [{ name: "Subject-FQDN", value: fqdn }] : [];
@@ -163,10 +165,12 @@ async function load(network: Network, fqdn: string | null): Promise<{ status: nu
 
   try {
     const [verdicts, transactions, conversations] = await Promise.all([
-      gateway.query([...query, { name: "Schema", value: SCHEMA }, ...subjectTag]),
-      gateway.query([...query, { name: "Schema", value: TRANSACTION_SCHEMA }, ...subjectTag]),
-      gateway.query([...query, { name: "Schema", value: CONVERSATION_SCHEMA }, ...subjectTag]),
+      search.query([...query, { name: "Schema", value: SCHEMA }, ...subjectTag]),
+      search.query([...query, { name: "Schema", value: TRANSACTION_SCHEMA }, ...subjectTag]),
+      search.query([...query, { name: "Schema", value: CONVERSATION_SCHEMA }, ...subjectTag]),
     ]);
+
+    const gateway = recordReader(search, join(process.cwd(), ".burn402", "arweave"), [...verdicts, ...transactions, ...conversations]);
 
     const tagOf = (tags: { name: string; value: string }[], name: string) => tags.find((t) => t.name === name)?.value ?? null;
     const seconds = (value: string | null) => {
@@ -182,7 +186,7 @@ async function load(network: Network, fqdn: string | null): Promise<{ status: nu
           schema: SCHEMA,
           kind: "verdict",
           headline: plainBreach(report.verdict?.verdict, report.verdict?.failure_mode),
-          rawUrl: `${gateway.gatewayUrl}/${item.id}`,
+          rawUrl: `${search.gatewayUrl}/${item.id}`,
           explorerUrl: EXPLORER[network](item.id),
           issuedAt: report.verdict?.issued_at ?? seconds(tagOf(item.tags, "Issued-At")),
           anchoredAt: item.blockAt,
@@ -205,12 +209,15 @@ async function load(network: Network, fqdn: string | null): Promise<{ status: nu
         let paymentTx: string | null = null;
         let paymentCluster: "devnet" | "mainnet" | null = null;
         let verified = false;
+        // A record that could not be downloaded was not checked; only a failure after that is the record's own.
+        let step = "arweave item";
         try {
           const body = JSON.parse(new TextDecoder().decode(await gateway.fetchData(item.id))) as {
             transaction?: { at?: number; subject?: string; plan?: string; outcome?: string; usd?: number | null; reason?: string | null; tx?: string | null; cluster?: string };
             jws?: string;
           };
           steps.push({ name: "arweave item", ok: true, detail: `uploaded by ${item.ownerKey}` });
+          step = "signature";
           if (body.transaction) {
             issuedAt = body.transaction.at ? Math.floor(body.transaction.at) : issuedAt;
             subject = body.transaction.subject ?? subject;
@@ -231,14 +238,14 @@ async function load(network: Network, fqdn: string | null): Promise<{ status: nu
             steps.push({ name: "signature", ok: true, detail: `signed by ${checkedJws.iss}, key sealed in the ANS transparency log` });
           }
         } catch (error) {
-          steps.push({ name: "signature", ok: false, detail: withoutPaths((error as Error).message) });
+          steps.push({ name: step, ok: false, detail: withoutPaths((error as Error).message) });
         }
         return {
           id: item.id,
           schema: TRANSACTION_SCHEMA,
           kind: "transaction",
           headline,
-          rawUrl: `${gateway.gatewayUrl}/${item.id}`,
+          rawUrl: `${search.gatewayUrl}/${item.id}`,
           explorerUrl: EXPLORER[network](item.id),
           issuedAt,
           anchoredAt: item.blockAt,
@@ -260,7 +267,7 @@ async function load(network: Network, fqdn: string | null): Promise<{ status: nu
           schema: CONVERSATION_SCHEMA,
           kind: "conversation",
           headline: plainConversation(report.record?.agreedPlan ?? tagOf(item.tags, "Plan"), messages, withheld),
-          rawUrl: `${gateway.gatewayUrl}/${item.id}`,
+          rawUrl: `${search.gatewayUrl}/${item.id}`,
           explorerUrl: EXPLORER[network](item.id),
           issuedAt: report.record?.at ? Math.floor(report.record.at) : seconds(tagOf(item.tags, "Issued-At")),
           anchoredAt: item.blockAt,
@@ -279,7 +286,7 @@ async function load(network: Network, fqdn: string | null): Promise<{ status: nu
     // by name alone, so nothing that says an agent broke a rule, no purchase, and nothing on mainnet can be
     // hidden by picking a name.
     const shown = checked.filter((r) => !(network === "testnet" && r.kind === "verdict" && r.outcome.tone === "good" && TEST_FIXTURE.test(r.subject ?? "")));
-    return { status: 200, body: { network, fqdn, gatewayUrl: gateway.gatewayUrl, query, readAt: Date.now(), records: shown } };
+    return { status: 200, body: { network, fqdn, gatewayUrl: search.gatewayUrl, query, readAt: Date.now(), records: shown } };
   } catch (error) {
     // this answer is cached and shared by every visitor, so it never names a folder on this computer
     return { status: 502, body: { network, fqdn, error: withoutPaths((error as Error).message) } };
