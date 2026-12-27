@@ -1,6 +1,6 @@
 # Handover: December 2026 upgrade
 
-Branch `upgrade-2026-12`, made from `x402-market` (`631805f`). Local only, nothing pushed. Written 2026-12-23, updated 2026-12-26.
+Branch `upgrade-2026-12`, made from `x402-market` (`631805f`). Local only, nothing pushed. Written 2026-12-23, updated 2026-12-27.
 
 ## What changed
 
@@ -31,6 +31,14 @@ Branch `upgrade-2026-12`, made from `x402-market` (`631805f`). Local only, nothi
 9. **Smaller fixes:** the real market says "on Base" with an Ethereum wallet (it always said Solana). `wallet-test.ts` prints
    PASS only when the payment came from the visitor and the machine was really released. `vitest.config.mts` is new, so
    tests can load the app's routes; the records route now has tests.
+10. **A design pass over Rent, Records and Overspend test** (`app/` only, no change to payment or limits). The "meter" look is
+    kept. What changed:
+    - Approval and the running machine sit above the price table, so the next step is seen first.
+    - Form errors appear under the field they are about.
+    - On touch screens, buttons and links are at least 44 px tall and fields use 16 px text. The menu has its own row on phones.
+    - The price table no longer cuts off its last column, and hides "Exact price" when nothing was quoted.
+    - The overspend result is a short headline with the detail below. Repeated sentences and links are gone.
+    - Keyboard users get a "Skip to the page" link, and each page has its own browser-tab title.
 
 The app has no AI prompts or model names, so there was nothing to move off Opus 5.5.
 
@@ -38,7 +46,7 @@ The app has no AI prompts or model names, so there was nothing to move off Opus 
 
 | | Before | After |
 |---|---|---|
-| Tests | 945 passed, 4 skipped | 985 passed, 4 skipped |
+| Tests | 945 passed, 4 skipped | 986 passed, 4 skipped |
 | `npm audit` | 5 | 0 |
 | Real seller, free quote for a server | refused (400) | quoted, both providers (and one `cloud-a` GPU) |
 | Quoting, real seller, 3 free quotes (one run each) | 14.4 s | 4.7 s |
@@ -60,6 +68,11 @@ The app has no AI prompts or model names, so there was nothing to move off Opus 
 - The `visitor` variant of the wallet test was not run: it needs `npm run public`, which puts the app on the internet.
 - The "on Base" wording was not seen in the browser (it needs an Ethereum wallet connected).
 - The old records list with an error was seen in the browser with a faked answer, and is covered by route tests.
+- The new design was not seen for a run that failed, nor for real-money and visitor-wallet runs past the form.
+
+Checked on 2026-12-27, in the browser at phone, tablet and desktop widths: a test-market rental (approve, machine ready,
+destroy), a refused run, Compare prices, Records, and the overspend test (5 of 5 blocked). No text on the three pages was
+under 4.5:1 contrast in the states measured.
 
 Checked on 2026-12-26: a full test-market rental in the browser with three quotes at a time (approve, pay on devnet, machine
 ready, destroy), the overspend test (5 of 5 blocked), and the wallet test, both the full rental and `revoke`.
@@ -73,6 +86,7 @@ ready, destroy), the overspend test (5 of 5 blocked), and the wallet test, both 
 - The seller's order endpoint sometimes takes up to 60 s.
 - **The testnet Arweave gateway (`https://ar-io.dev`) was down on 2026-12-26** (error 504), so testnet records could not be read
   and `lib/anchor/live.test.ts` fails. Nothing in the app causes it. The page shows the error after 20 to 60 s.
+  It answered again on 2026-12-27; the live test was not run again.
 - All 80 payment records on mainnet say "Signer not in this log": they were signed with an older key that this computer's
   log does not have. The other 35 verify.
 - The comparison reads the 64 cheapest Vast.ai offers per band, so a need with many vCPUs or a named region can still miss

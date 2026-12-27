@@ -80,7 +80,7 @@ export function LogDrawer({
         </h2>
         <button
           ref={closeRef}
-          className="ml-auto inline-flex h-8 items-center rounded-[3px] border border-rule-strong px-3 text-foreground hover:border-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
+          className="ml-auto inline-flex h-9 items-center rounded-[3px] border border-rule-strong px-3 text-[14px] text-foreground hover:border-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
           aria-label="Close the log"
           onClick={() => onClose()}
         >
@@ -93,7 +93,7 @@ export function LogDrawer({
         {log.map((l) => (
           <div
             key={l.seq}
-            className={`${l.kind === "error" || l.kind === "refused" || l.kind === "breach" ? "text-bad" : l.kind === "step" ? "mt-2 font-semibold" : ""} whitespace-pre-wrap break-all`}
+            className={`${l.kind === "error" || l.kind === "refused" || l.kind === "breach" ? "text-bad" : l.kind === "step" ? "mt-2 font-semibold" : ""} whitespace-pre-wrap [overflow-wrap:anywhere]`}
           >
             <span className="text-muted">{clock(l.at)} </span>
             {l.code} {l.text}

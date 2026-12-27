@@ -80,8 +80,20 @@ export function MarketPrices({
   // The interruptible column only when some row has an interruptible price.
   const spotColumn = rows.some((r) => r.spotHourlyUsd !== null);
 
+  // Where the prices came from: under the table when there is one, else at the top, where it is the main message.
+  const sources = prices && (
+    <p className="max-w-[72ch] text-[12px] leading-4 text-muted tabular-nums">
+      {priceSourceLines(prices).map((s, i) => (
+        <span key={i} className={s.ok ? undefined : "text-bad"}>
+          {i > 0 && " "}
+          {s.text}
+        </span>
+      ))}
+    </p>
+  );
+
   return (
-    <section aria-labelledby={headingId} className="space-y-2">
+    <section aria-labelledby={headingId} className="space-y-3">
       <div>
         <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
           <H
@@ -92,32 +104,26 @@ export function MarketPrices({
           >
             Prices elsewhere
           </H>
-          {onClose && (
-            <button type="button" className={`text-[12px] leading-4 ${TEXT_BTN}`} onClick={onClose}>
+          {/* Over an ended run, going back to it is the way to close this. */}
+          {onClose && !onBack && (
+            <button type="button" className={`text-[14px] leading-5 ${TEXT_BTN}`} onClick={onClose}>
               Close
             </button>
           )}
           {onBack && (
-            <button type="button" className={`text-[12px] leading-4 ${TEXT_BTN}`} onClick={onBack}>
+            <button type="button" className={`text-[14px] leading-5 ${TEXT_BTN}`} onClick={onBack}>
               Back to the last run
             </button>
           )}
         </div>
-        {intro && <p className="mt-0.5 text-[12px] leading-4 text-muted">{intro}</p>}
+        {intro && <p className="mt-0.5 text-[14px] leading-5 text-muted">{intro}</p>}
       </div>
 
       {!prices ? (
         <p className="text-muted">Reading live prices…</p>
       ) : (
         <>
-          <p className="text-[12px] leading-4 text-muted tabular-nums">
-            {priceSourceLines(prices).map((s, i) => (
-              <span key={i} className={s.ok ? undefined : "text-bad"}>
-                {i > 0 && " "}
-                {s.text}
-              </span>
-            ))}
-          </p>
+          {!showTable && sources}
 
           {lead && (
             <div>
@@ -143,11 +149,11 @@ export function MarketPrices({
                       Machine
                     </th>
                     <th scope="col" className={`${PAD} text-right font-medium`}>
-                      Price an hour
+                      Price per hour
                     </th>
                     {spotColumn && (
                       <th scope="col" className={`hidden ${PAD} text-right font-medium @min-[43rem]:table-cell`}>
-                        Interruptible price an hour
+                        Interruptible price per hour
                       </th>
                     )}
                     <th scope="col" className="py-2 font-medium">
@@ -228,7 +234,7 @@ export function MarketPrices({
                             {r.spotHourlyUsd !== null ? usd4(r.spotHourlyUsd) : <span className="sr-only">not published</span>}
                           </td>
                         )}
-                        <td className="py-2 text-muted">No: it does not take x402 payments</td>
+                        <td className="py-2 text-muted">No</td>
                       </tr>
                     );
                   })}
@@ -238,9 +244,14 @@ export function MarketPrices({
           )}
 
           {showTable && (
-            <p className="max-w-[64ch] text-[12px] leading-4 text-muted">
-              Other providers&apos; prices come from their public price lists. Your agent only ever pays a price a seller has confirmed.
-            </p>
+            <div className="space-y-1">
+              {rows.length > 0 && (
+                <p className="max-w-[72ch] text-[14px] leading-5 text-muted">
+                  The other providers don&apos;t take x402 payments, so your agent can&apos;t rent there. It only ever pays a price a seller has confirmed.
+                </p>
+              )}
+              {sources}
+            </div>
           )}
         </>
       )}

@@ -4,7 +4,7 @@ import { useState } from "react";
 import type { MarketRunView, OfferRow } from "@/lib/market/run";
 import { Fold } from "./Fold";
 import { usd4 } from "./format";
-import { leftOutPhrase, leftOutSummary, machineSize, quoteNote, sourceLines } from "./market-copy";
+import { leftOutPhrase, leftOutSummary, machineSize, providerName, quoteNote, sourceLines } from "./market-copy";
 import { MONO_ID } from "./ui";
 
 const MAX_ROWS = 8;
@@ -49,6 +49,9 @@ export function OffersTable({ run }: { run: MarketRunView }) {
     }
   };
 
+  // When every plan was left out no price can be asked for, so the exact-price column would only be empty.
+  const quotable = shown.some((r) => r.state !== "left out");
+
   return (
     <section className="space-y-2" aria-label="Plans compared">
       {sources.length > 0 && (
@@ -71,13 +74,13 @@ export function OffersTable({ run }: { run: MarketRunView }) {
                 <th className={`${PAD} pl-[13px] font-medium`}>Plan</th>
                 <th className={`hidden ${PAD} font-medium @min-[37rem]:table-cell`}>Provider</th>
                 <th className={`hidden ${PAD} font-medium @min-[37rem]:table-cell`}>Size</th>
-                <th className={`${PAD} text-right font-medium`}>Price per hour</th>
-                <th className={`${PAD} text-right font-medium`} title="The exact amount the seller confirmed for this rental">
-                  Exact price
-                </th>
-                <th className="hidden py-2 font-medium @min-[30rem]:table-cell">
-                  <span className="sr-only">Status</span>
-                </th>
+                <th className={`${PAD} text-right font-medium @min-[37rem]:whitespace-nowrap`}>Price per hour</th>
+                {quotable && (
+                  <th className={`${PAD} text-right font-medium @min-[37rem]:whitespace-nowrap`} title="The exact amount the seller confirmed for this rental">
+                    Exact price
+                  </th>
+                )}
+                <th className="hidden py-2 font-medium @min-[30rem]:table-cell">Status</th>
               </tr>
             </thead>
             <tbody>
@@ -87,29 +90,32 @@ export function OffersTable({ run }: { run: MarketRunView }) {
                 const out = r.state === "left out";
                 return (
                   <tr key={`${r.seller}:${r.id}:${r.state}:${i}`} aria-current={chosen ? "true" : undefined} className={`border-b border-rule transition-colors hover:bg-surface/70 ${out ? "text-muted" : ""}`}>
-                    {/* Plan ids never break mid-word: the table scrolls sideways instead, and the full id is in the title. */}
+                    {/* Wide tables keep a plan id on one line. Narrow ones wrap it, so the exact price stays on screen. */}
                     <td className={`border-l-2 ${PAD} pl-3 ${chosen ? "border-foreground font-semibold" : "border-transparent"}`} title={r.region ? `${r.id} in ${r.region}` : r.id}>
-                      <span className={`whitespace-nowrap ${MONO_ID}`}>{r.id}</span>
+                      <span className={`[overflow-wrap:anywhere] @min-[30rem]:whitespace-nowrap ${MONO_ID}`}>{r.id}</span>
                       {r.region && <span className={`font-normal whitespace-nowrap text-muted ${MONO_ID}`}> {r.region}</span>}
                       {/* Narrow tables: the status under the plan name instead of a column that would scroll out of view. */}
                       <span className={`block text-[12px] leading-4 @min-[30rem]:hidden ${s.tone}`} title={s.title}>
                         {s.word}
                       </span>
                     </td>
-                    <td className={`hidden ${PAD} @min-[37rem]:table-cell`}>{r.provider}</td>
-                    <td className={`hidden ${PAD} whitespace-nowrap @min-[37rem]:table-cell`}>{machineSize(r)}</td>
+                    <td className={`hidden ${PAD} @min-[37rem]:table-cell`}>{providerName(r.provider)}</td>
+                    {/* The one cell that may wrap: a long GPU size must not push the status past the edge. */}
+                    <td className={`hidden ${PAD} @min-[37rem]:table-cell`}>{machineSize(r)}</td>
                     <td className={`${PAD} text-right`}>{usd4(r.hourlyUsd)}</td>
-                    <td className={`${PAD} text-right`}>
-                      {r.quoteUsd === null ? (
-                        ""
-                      ) : chosen ? (
-                        <span className="font-semibold text-foreground underline decoration-amber decoration-2 underline-offset-4" title="The amount this rental pays, shown amber in the meter">
-                          {r.quoteExact ?? usd4(r.quoteUsd)}
-                        </span>
-                      ) : (
-                        (r.quoteExact ?? usd4(r.quoteUsd))
-                      )}
-                    </td>
+                    {quotable && (
+                      <td className={`${PAD} text-right`}>
+                        {r.quoteUsd === null ? (
+                          ""
+                        ) : chosen ? (
+                          <span className="font-semibold text-foreground underline decoration-amber decoration-2 underline-offset-4" title="The amount this rental pays, shown amber in the meter">
+                            {r.quoteExact ?? usd4(r.quoteUsd)}
+                          </span>
+                        ) : (
+                          (r.quoteExact ?? usd4(r.quoteUsd))
+                        )}
+                      </td>
+                    )}
                     <td className={`hidden py-2 text-[12px] leading-4 whitespace-nowrap @min-[30rem]:table-cell ${s.tone}`} title={s.title}>
                       {s.word}
                     </td>

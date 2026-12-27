@@ -1,6 +1,7 @@
 /**
  * A joined segmented control: buttons share borders, outer corners 3px, inner corners square.
- * Selected is ink-filled. A `danger` option (Arweave mainnet) carries a 6px bad-red dot before its label
+ * Selected is a white key with a 2px ink edge, drawn inside so nothing moves: the filled ink look belongs to
+ * the page's one main button. A `danger` option (Arweave mainnet) carries a 6px bad-red dot before its label
  * and shows a red outline only on hover and focus. With `spends` as well (the real market, which spends
  * real money) the option fills red when chosen; a danger option that only reads stays ink.
  */
@@ -24,7 +25,7 @@ export function Segmented<T extends string | number>({
   className?: string;
   id?: string;
   describedBy?: string;
-  /** Fills the width it is given, the options sharing it equally (the filter rail). */
+  /** Fills the width it is given, the options sharing the spare room (the filter rail). */
   fill?: boolean;
 }) {
   return (
@@ -35,8 +36,8 @@ export function Segmented<T extends string | number>({
         const tone = on
           ? o.danger && o.spends
             ? "z-10 border-bad bg-bad text-white"
-            : "z-10 border-foreground bg-foreground text-surface"
-          : "border-rule-strong bg-transparent text-foreground hover:z-[5] hover:border-foreground";
+            : "z-10 border-foreground bg-surface text-foreground shadow-[inset_0_0_0_1px_var(--foreground)]"
+          : "border-rule-strong bg-transparent text-muted hover:z-[5] hover:border-foreground hover:text-foreground";
         const danger = o.danger ? "hover:z-[11] hover:border-bad focus-visible:z-[11] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-bad" : "";
         return (
           <button
@@ -45,7 +46,7 @@ export function Segmented<T extends string | number>({
             aria-pressed={on}
             disabled={disabled}
             onClick={() => onChange(o.value)}
-            className={`relative inline-flex h-9 items-center gap-2 border text-[14px] leading-5 whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50 ${fill ? "min-w-0 flex-1 justify-center px-2" : "shrink-0 px-4"} ${tone} ${danger} ${
+            className={`relative inline-flex h-9 items-center gap-2 border text-[14px] leading-5 whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50 ${fill ? "min-w-0 flex-auto justify-center px-2" : "shrink-0 px-4"} ${tone} ${danger} ${
               i === 0 ? "rounded-l-[3px] rounded-r-none" : "-ml-px rounded-none"
             } ${i === options.length - 1 ? "rounded-r-[3px]" : ""}`}
           >

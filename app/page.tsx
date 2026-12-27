@@ -276,7 +276,7 @@ export default function Page() {
       </div>
 
       {run && !running && (
-        <div className="mt-3 shrink-0 lg:hidden">
+        <div className="mt-5 shrink-0 lg:hidden">
           <button type="button" className={BTN} onClick={rentAnother}>
             Start another rental
           </button>
@@ -356,7 +356,7 @@ export default function Page() {
                   onBack={run && panelBody(run, true) === "compare" ? backToRun : undefined}
                   focusOnShow
                   intro={`For ${needText(compare.need)}, ${hoursText(compare.need.hours)}, on the ${MARKET_NAME[compare.market].toLowerCase()}.`}
-                  outro="Nothing was rented or paid."
+                  outro="Comparing prices rents nothing and pays nothing."
                 />
               )
             }

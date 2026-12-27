@@ -167,7 +167,7 @@ export function MachinePanel({
   const secondsLeft = m?.destroyAt != null ? Math.max(0, (m.destroyAt - nowMs) / 1000) : null;
 
   return (
-    <section aria-labelledby="machine-heading" className="space-y-3 border-l-2 pl-3" style={{ borderColor: gone ? "var(--rule)" : "var(--foreground)" }}>
+    <section aria-labelledby="machine-heading" className={`space-y-3 rounded-[3px] border px-4 py-4 sm:px-5 ${gone ? "border-rule" : "border-foreground bg-surface"}`}>
       <h3 id="machine-heading" ref={headingRef} tabIndex={-1} className="text-[14px] leading-5 font-semibold text-foreground focus:outline-none">
         {!m ? "Your payment" : gone ? "The machine you rented" : "Your machine"}
       </h3>

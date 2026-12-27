@@ -10,7 +10,7 @@ import { readyWalletForNetwork, signPaymentWithWallet, signWithWallet, useWallet
 import { WalletConnect } from "./WalletConnect";
 
 const PAY_TEST =
-  "inline-flex h-10 shrink-0 items-center rounded-[3px] border border-foreground bg-foreground px-5 text-[14px] leading-5 font-semibold text-surface enabled:hover:bg-[#2B3644] disabled:cursor-not-allowed disabled:border-segment disabled:bg-segment disabled:text-muted";
+  "inline-flex h-10 shrink-0 items-center rounded-[3px] border border-foreground bg-foreground px-5 text-[14px] leading-5 font-semibold text-surface enabled:hover:bg-ink-hover disabled:cursor-not-allowed disabled:border-segment disabled:bg-segment disabled:text-muted";
 
 /** The one control that spends real money: amber, the site's money colour, with ink text (7.3:1). */
 const PAY_REAL =
@@ -139,7 +139,7 @@ export function ApprovalBar({ run, walletReady, post, onFocusNext }: { run: Mark
       : null;
 
   return (
-    <section aria-labelledby="approval-heading" className="space-y-3 border-l-2 border-foreground pl-3">
+    <section aria-labelledby="approval-heading" className="space-y-4 rounded-[3px] border border-foreground bg-surface px-4 py-4 sm:px-5">
       <div>
         <h3 id="approval-heading" className="text-[14px] leading-5 font-semibold text-foreground">
           Your approval
@@ -160,7 +160,7 @@ export function ApprovalBar({ run, walletReady, post, onFocusNext }: { run: Mark
             will belong to your wallet, so you sign again each time you check on it or destroy it.
           </p>
         )}
-        <p className="mt-1 max-w-[64ch] text-[12px] leading-4 text-muted">
+        <p className="mt-1 max-w-[64ch] text-muted">
           This price is fixed. Your agent refuses to pay if the seller asks for more, or for more than your limits.
         </p>
       </div>
@@ -177,7 +177,7 @@ export function ApprovalBar({ run, walletReady, post, onFocusNext }: { run: Mark
           <button className={real ? PAY_REAL : PAY_TEST} disabled={busy !== null || !agentReady || !ownReady} aria-describedby={reason ? "pay-reason" : undefined} onClick={() => void pay()}>
             {busy === "wallet" ? "Check your wallet…" : busy === "pay" ? "Paying…" : own ? (run.selfManaged ? "Sign in wallet and rent" : "Approve in wallet and rent") : "Pay and rent"}
           </button>
-          <button className={BTN} disabled={busy !== null} onClick={() => void cancel()}>
+          <button className={`${BTN} h-10`} disabled={busy !== null} onClick={() => void cancel()}>
             {busy === "cancel" ? "Cancelling…" : "Cancel"}
           </button>
           {reason && (

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { MarketRunView } from "@/lib/market/run";
 import type { PriceComparison } from "@/lib/market/prices/compare";
 import type { MarketPrice } from "@/lib/market/prices/types";
-import { approvalDetail, approvalSentence, billedHoursLine, buyableMachine, buyableWord, cheapestMarks, panelBody, priceRows, endState, listJoin, priceMachine, priceSourceLines, pricesAllFailed, pricesLead, safeLink, fallbackLine, machineSize, hoursText, leftOutPhrase, leftOutSummary, paymentLine, prepaidFacts, quoteNote, shortAddress, solscanUrl, solscanUrlForCluster, sourceLines, surchargeLine, timeLeft } from "./market-copy";
+import { approvalDetail, approvalSentence, billedHoursLine, buyableMachine, buyableWord, cheapestMarks, panelBody, priceRows, endState, listJoin, priceMachine, providerName, priceSourceLines, pricesAllFailed, pricesLead, safeLink, fallbackLine, machineSize, hoursText, leftOutPhrase, leftOutSummary, paymentLine, prepaidFacts, quoteNote, shortAddress, solscanUrl, solscanUrlForCluster, sourceLines, surchargeLine, timeLeft } from "./market-copy";
 import { marketStage } from "./stages";
 
 const need = { kind: "cpu" as const, vcpus: 1, ramGb: 1, vramGb: 0, hours: 1, regions: [], allowSpot: false };
@@ -410,5 +410,11 @@ describe("market prices", () => {
     expect(safeLink("http://example.com")).toBeNull();
     expect(safeLink("javascript:alert(1)")).toBeNull();
     expect(safeLink(" https://x")).toBeNull();
+  });
+});
+
+describe("providerName", () => {
+  it("writes provider ids as names", () => {
+    expect(["vultr", "digitalocean", "vast", "cloud-a", "gpu-pool", "OVHcloud", ""].map(providerName)).toEqual(["Vultr", "DigitalOcean", "Vast.ai", "Cloud A", "GPU pool", "OVHcloud", ""]);
   });
 });

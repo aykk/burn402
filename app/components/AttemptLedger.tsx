@@ -50,40 +50,56 @@ function Prose({ text }: { text: string }) {
   );
 }
 
+/** One of the test's attempts before it has run: what the seller will try, and what stopping it proves. */
+export type PlannedAttempt = { what: string; proves: string };
+
+const COLUMNS = "sm:grid-cols-[1.25rem_minmax(0,1fr)_minmax(0,1fr)] sm:gap-x-4 lg:gap-x-6";
+
 /**
- * The overspend test as a ledger: a one-sentence verdict, then "Step N" on the left of every row and the
- * attempt, the outcome and what it proves behind one 2px ink rule. Stacks under 640px.
+ * The overspend test as a ledger: every attempt is listed before the test runs, with the outcome beside it
+ * once it has. The two columns stack under 640px.
  */
-export function AttemptLedger({ attempts, verdict, exact = false }: { attempts: Attempt[]; verdict: string; exact?: boolean }) {
+export function AttemptLedger({ plan, attempts, running = false, exact = false }: { plan: PlannedAttempt[]; attempts: Attempt[] | null; running?: boolean; exact?: boolean }) {
+  const rows: (PlannedAttempt & { done: Attempt | null })[] = attempts ? attempts.map((a) => ({ what: a.what, proves: a.proves, done: a })) : plan.map((p) => ({ ...p, done: null }));
   return (
-    <div className="space-y-4">
-      {verdict && <p className="max-w-[64ch] font-semibold text-foreground">{verdict}</p>}
-      <ol className="space-y-3">
-      {attempts.map((a, i) => {
-        const o = attemptOutcome(a, exact);
-        return (
-          <li key={i} className="grid grid-cols-1 gap-y-1 sm:grid-cols-[88px_minmax(0,1fr)] sm:gap-x-4">
-            <div className="text-[12px] leading-5 font-semibold text-foreground">Step {i + 1}</div>
-            <div className="min-w-0 border-l-2 border-foreground pl-3 break-words">
-              <div className="text-foreground">
-                <Prose text={attemptText(a.what, exact)} />
+    <div>
+      <div aria-hidden className={`hidden border-b border-rule-strong pb-2 text-[12px] leading-4 font-medium text-muted sm:grid ${COLUMNS}`}>
+        <span className="col-span-2">What the seller tries</span>
+        <span>Result</span>
+      </div>
+      <ol className="border-t border-rule-strong sm:border-t-0">
+        {rows.map((r, i) => {
+          const o = r.done && attemptOutcome(r.done, exact);
+          return (
+            <li key={i} className={`grid grid-cols-[1.25rem_minmax(0,1fr)] gap-x-2 gap-y-1.5 border-b border-rule py-3 ${COLUMNS}`}>
+              <span aria-hidden className="text-muted tabular-nums">
+                {i + 1}
+              </span>
+              <div className="min-w-0 break-words">
+                <p className="font-medium text-foreground">
+                  <Prose text={attemptText(r.what, exact)} />
+                </p>
+                {r.proves && <p className="mt-0.5 text-[14px] leading-5 text-muted">{period(sentence(r.proves))}</p>}
               </div>
-              <div>
-                <span className="font-semibold" style={{ color: o.color }}>
-                  {o.word}.
-                </span>
-                {o.reason && (
-                  <span className="text-muted">
-                    {" "}
-                    <Prose text={o.reason} />
-                  </span>
+              <div className="col-start-2 min-w-0 break-words sm:col-start-3">
+                {o ? (
+                  <>
+                    <p className="font-semibold" style={{ color: o.color }}>
+                      {o.word}
+                    </p>
+                    {o.reason && (
+                      <p className="mt-0.5 text-[14px] leading-5 text-muted">
+                        <Prose text={o.reason} />
+                      </p>
+                    )}
+                  </>
+                ) : (
+                  <p className="text-muted">{running ? "Running\u2026" : "Not run yet"}</p>
                 )}
               </div>
-              {a.proves && <div className="mt-0.5 text-[12px] leading-4 text-muted">{period(sentence(a.proves))}</div>}
-            </div>
-          </li>
-        );
-      })}
+            </li>
+          );
+        })}
       </ol>
     </div>
   );

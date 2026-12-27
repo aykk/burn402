@@ -3,7 +3,7 @@
 import type { PlanPreview as Preview } from "@/lib/market/session";
 import type { Need } from "@/lib/market/types";
 import { usd4 } from "./format";
-import { hoursText, leftOutSummary, machineSize } from "./market-copy";
+import { hoursText, leftOutSummary, machineSize, providerName } from "./market-copy";
 import { MONO_ID } from "./ui";
 
 const PAD = "py-2 pr-3 @min-[30rem]:pr-4";
@@ -58,9 +58,7 @@ export function PlanPreview({ state }: { state: PreviewState }) {
                 <th className={`hidden ${PAD} font-medium @min-[37rem]:table-cell`}>Size</th>
                 <th className={`${PAD} text-right font-medium`}>Price per hour</th>
                 <th className={`${PAD} text-right font-medium`}>Estimated total</th>
-                <th className="hidden py-2 font-medium @min-[30rem]:table-cell">
-                  <span className="sr-only">Standing</span>
-                </th>
+                <th className="hidden py-2 font-medium @min-[30rem]:table-cell">Note</th>
               </tr>
             </thead>
             <tbody>
@@ -70,10 +68,10 @@ export function PlanPreview({ state }: { state: PreviewState }) {
                 return (
                   <tr key={r.id} aria-current={first ? "true" : undefined} className="border-b border-rule transition-colors hover:bg-surface/70">
                     <td className={`border-l-2 ${PAD} pl-3 ${first ? "border-foreground font-semibold" : "border-transparent"}`} title={r.id}>
-                      <span className={`whitespace-nowrap ${MONO_ID}`}>{r.id}</span>
+                      <span className={`[overflow-wrap:anywhere] @min-[30rem]:whitespace-nowrap ${MONO_ID}`}>{r.id}</span>
                       {word && <span className={`block text-[12px] leading-4 font-normal @min-[30rem]:hidden ${first ? "text-foreground" : "text-muted"}`}>{word}</span>}
                     </td>
-                    <td className={`hidden ${PAD} @min-[37rem]:table-cell`}>{r.provider}</td>
+                    <td className={`hidden ${PAD} @min-[37rem]:table-cell`}>{providerName(r.provider)}</td>
                     <td className={`hidden ${PAD} whitespace-nowrap @min-[37rem]:table-cell`}>{machineSize(r)}</td>
                     <td className={`${PAD} text-right`}>{usd4(r.hourlyUsd)}</td>
                     <td className={`${PAD} text-right ${first ? "font-semibold" : ""}`}>{usd4(r.estimateUsd)}</td>

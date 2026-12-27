@@ -87,8 +87,8 @@ const SAID_ALREADY = new Set(["CANCELLED", "STOPPED", "NOTHING_FITS"]);
 export type FocusNext = "machine" | "heading" | null;
 
 /**
- * The right column: the stage row, what the run is doing, the plans compared, the approval stop, the
- * machine, and how the run ended.
+ * The right column: the stage row, what the run is doing or how it ended, the approval stop, the machine,
+ * then the plans compared and what the same machine costs elsewhere.
  */
 export function MarketPanel({
   run,
@@ -192,7 +192,7 @@ export function MarketPanel({
             {heading}
           </h2>
           {BEFORE_PAYING.has(run.phase) && (
-            <button type="button" className={`text-[12px] leading-4 ${TEXT_BTN}`} disabled={stopping} onClick={() => void stop()}>
+            <button type="button" className={`text-[14px] leading-5 ${TEXT_BTN}`} disabled={stopping} onClick={() => void stop()}>
               {stopping ? "Stopping…" : "Stop"}
             </button>
           )}
@@ -204,7 +204,8 @@ export function MarketPanel({
         {ended && (
           <div className="mt-3 space-y-1">
             <p className={`max-w-[64ch] ${ended.tone === "bad" ? "text-bad" : "text-foreground"}`} title={run.refusal?.code}>
-              {ended.sentence}
+              {/* The heading above is the title, so a sentence that opens with it goes on from there. */}
+              {ended.sentence.startsWith(`${ended.title}. `) ? ended.sentence.slice(ended.title.length + 2) : ended.sentence}
             </p>
             {run.refusal && run.refusal.detail.trim() && !SAID_ALREADY.has(run.refusal.code) && sentence(run.refusal.detail) !== ended.sentence && (
               <p className="max-w-[64ch] text-[12px] leading-4 text-muted [overflow-wrap:anywhere]" title={run.refusal.code}>
@@ -231,15 +232,9 @@ export function MarketPanel({
         </div>
       )}
 
-      <OffersTable run={run} />
-
-      {/* The wider market: between the plan table and the next block, except at the approval stop, where it sits
-          under Pay and Cancel so nothing above the Pay button can grow when the prices land. */}
-      {run.phase !== "approval" && prices}
-
+      {/* What the owner must act on comes before the evidence: Pay, the payment on its way, then the machine and
+          Destroy now. The tables under them can grow as prices land without moving any of these buttons. */}
       {run.phase === "approval" && <ApprovalBar run={run} walletReady={walletReady[run.market]} post={post} onFocusNext={setFocusNext} />}
-
-      {run.phase === "approval" && prices}
 
       {run.phase === "paying" && !run.payment && run.approval && (
         <p className="border-l-2 border-foreground pl-3 text-foreground tabular-nums">
@@ -252,6 +247,10 @@ export function MarketPanel({
 
       {/* A wallet-funded run that ended without a confirmed payment may have left an approval behind. */}
       {run.wallet && run.walletApproved && run.spent !== "paid" && (run.phase === "failed" || run.phase === "refused" || run.phase === "released") && <RevokeApproval key={run.id} run={run} />}
+
+      <OffersTable run={run} />
+
+      {prices}
 
       {/* An ended run that still needs the owner keeps Destroy now and its money message in view; the comparison goes under it. */}
       {body === "run+compare" && compare}

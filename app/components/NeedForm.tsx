@@ -35,7 +35,7 @@ export type RunBody = {
 export type CompareBody = { market: MarketId; need: Need; budgetUsd: number; rateUsdHr: number };
 
 const START =
-  "inline-flex h-10 shrink-0 items-center rounded-[3px] border border-foreground bg-foreground px-5 text-[14px] leading-5 font-semibold text-surface enabled:hover:bg-[#2B3644] disabled:cursor-not-allowed disabled:border-segment disabled:bg-segment disabled:text-muted";
+  "inline-flex h-10 shrink-0 items-center rounded-[3px] border border-foreground bg-foreground px-5 text-[14px] leading-5 font-semibold text-surface enabled:hover:bg-ink-hover disabled:cursor-not-allowed disabled:border-segment disabled:bg-segment disabled:text-muted";
 
 /** Number fields with the unit inside: no spinner arrows to collide with the suffix (arrow keys still step). */
 const NUMBER = "[appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none";
@@ -102,6 +102,8 @@ function NumberField(props: {
   unit?: { shown: string; spoken: string };
   dollar?: boolean;
   disabled: boolean;
+  /** What is wrong with the value, shown under the field. */
+  error?: string | null;
 }) {
   const unitId = `${props.id}-unit`;
   return (
@@ -124,7 +126,8 @@ function NumberField(props: {
           step={props.step}
           value={Number.isFinite(props.value) ? props.value : ""}
           disabled={props.disabled}
-          aria-describedby={`${props.unit ? `${unitId} ` : ""}help-${props.id}`}
+          aria-describedby={`${props.error ? `${props.id}-error ` : ""}${props.unit ? `${unitId} ` : ""}help-${props.id}`}
+          aria-invalid={props.error ? true : undefined}
           className={`${INPUT} ${NUMBER} w-full tabular-nums ${props.dollar ? "pl-[25px]" : ""} ${props.unit ? (props.unit.shown.length > 2 ? "pr-11" : "pr-9") : ""}`}
           onChange={(e) => props.onChange(e.target.value === "" ? Number.NaN : Number(e.target.value))}
         />
@@ -135,7 +138,17 @@ function NumberField(props: {
           </span>
         )}
       </div>
+      {props.error && <FieldError id={`${props.id}-error`} text={props.error} />}
     </>
+  );
+}
+
+/** What is wrong with a field, right under it, in the column of the fields. */
+function FieldError({ id, text }: { id: string; text: string }) {
+  return (
+    <p id={id} role="alert" className="col-start-2 -mt-1 text-[12px] leading-4 text-bad">
+      {text}
+    </p>
   );
 }
 
@@ -269,23 +282,25 @@ export function NeedForm(props: {
   }
 
   const regionList = parseRegions(regions);
-  const invalid: string | null = !(Number.isInteger(vcpus) && inRange(vcpus, 1, 64))
-    ? "vCPUs must be a whole number from 1 to 64."
+  // The first field that is wrong and what is wrong with it. The form shows one at a time, under its field.
+  const invalid: { field: "vcpus" | "ram" | "vram" | "hours" | "regions" | "budget" | "rate"; text: string } | null = !(Number.isInteger(vcpus) && inRange(vcpus, 1, 64))
+    ? { field: "vcpus", text: "Enter a whole number from 1 to 64." }
     : !inRange(ramGb, 0.5, 512)
-      ? "RAM must be from 0.5 to 512 GB."
+      ? { field: "ram", text: "Enter 0.5 to 512 GB." }
       : kind === "gpu" && !inRange(vramGb, 0, 200)
-        ? "GPU memory must be from 0 to 200 GB."
+        ? { field: "vram", text: "Enter 0 to 200 GB." }
         : !inRange(hours, 1 / 60, 72)
-          ? "Hours must be from 1 minute to 72 hours."
+          ? { field: "hours", text: "Enter 1 minute (0.017) to 72 hours." }
           : regionList.length > 10
-            ? "Pick at most 10 regions."
+            ? { field: "regions", text: "Enter at most 10 regions." }
             : !regionList.every((x) => REGION_RE.test(x))
-              ? "A region is 2 to 20 lowercase letters, digits, colons or dashes, such as ewr."
+              ? { field: "regions", text: "Use region codes of 2 to 20 letters, digits, colons or dashes, such as ewr." }
               : !inRange(budget, 0.01, 20)
-                ? "The budget must be from $0.01 to $20."
+                ? { field: "budget", text: "Enter $0.01 to $20." }
                 : !inRange(rate, 0.001, Math.min(budget, 20))
-                  ? "The hourly limit must be from $0.001 up to the budget."
+                  ? { field: "rate", text: "Enter $0.001 up to the budget." }
                   : null;
+  const errorOf = (field: NonNullable<typeof invalid>["field"]) => (invalid?.field === field ? invalid.text : null);
 
   const blocked = running || starting || invalid !== null;
   // The real market, when the owner has opened it to the public, is paid from the visitor's own wallet only.
@@ -308,7 +323,7 @@ export function NeedForm(props: {
 
   // Shown beside the buttons. A missing wallet does not block the scan, the quotes or a price comparison, only the payment.
   const reason: ReactNode = invalid ? (
-    invalid
+    "Fix the field marked in red to go on."
   ) : running || starting ? (
     "A run is in progress"
   ) : needsWallet ? (
@@ -356,61 +371,57 @@ export function NeedForm(props: {
         What you need
       </h2>
 
-      <div className="space-y-1.5">
+      {/* What is rented: one filter per row, label on the left. Units sit inside the fields. */}
+      <div className={ROWS}>
         <Label help="market" forId="market-choice">
           Market
         </Label>
         {/* The public demo has one market unless the owner opened the real one, which a visitor pays for from their own wallet. */}
         {publicDemo && !snap?.publicReal ? (
-          <p id="market-choice" className="text-foreground">
-            <span className="font-medium">Test</span>
-            <span className="text-muted">: play money and pretend machines. Nothing here costs real money.</span>
+          <p id="market-choice" className="font-medium text-foreground">
+            Test
           </p>
         ) : (
           <Segmented id="market-choice" describedBy={market === "real" ? "help-market real-line" : "help-market"} label="Market" options={MARKET_OPTIONS} value={market} onChange={setMarket} disabled={disabled} fill />
         )}
         {/* Under the Market choice it belongs to. */}
+        {publicDemo && !snap?.publicReal && <p className="col-span-2 -mt-1 text-[14px] leading-5 text-muted">Play money and pretend machines. Nothing here costs real money.</p>}
         {market === "real" && (
-          <p id="real-line" className="text-foreground">
+          <p id="real-line" className="col-span-2 text-[14px] leading-5 text-foreground">
             Real USDC (digital dollars on {onBase ? "Base" : "Solana"}) and a real machine. You approve every payment.
           </p>
         )}
-      </div>
-
-      <div className="space-y-1.5">
         <Label help="kind" forId="kind-choice">
           Machine
         </Label>
         <Segmented id="kind-choice" describedBy="help-kind" label="Machine" options={KIND_OPTIONS} value={kind} onChange={setKind} disabled={disabled} fill />
-      </div>
-
-      {/* The machine: one filter per row. Units sit inside the fields. */}
-      <div className={ROWS}>
-        <NumberField id="vcpus-input" label="vCPUs" help="size" value={vcpus} onChange={setVcpus} min={1} max={64} step={1} disabled={disabled} />
-        <NumberField id="ram-input" label="RAM" help="size" value={ramGb} onChange={setRamGb} min={0.5} max={512} step={0.5} unit={{ shown: "GB", spoken: "gigabytes" }} disabled={disabled} />
+        <NumberField id="vcpus-input" error={errorOf("vcpus")} label="vCPUs" help="size" value={vcpus} onChange={setVcpus} min={1} max={64} step={1} disabled={disabled} />
+        <NumberField id="ram-input" error={errorOf("ram")} label="RAM" help="size" value={ramGb} onChange={setRamGb} min={0.5} max={512} step={0.5} unit={{ shown: "GB", spoken: "gigabytes" }} disabled={disabled} />
         {kind === "gpu" && (
-          <NumberField id="vram-input" label="GPU memory" help="size" value={vramGb} onChange={setVramGb} min={0} max={200} step={1} unit={{ shown: "GB", spoken: "gigabytes" }} disabled={disabled} />
+          <NumberField id="vram-input" error={errorOf("vram")} label="GPU memory" help="size" value={vramGb} onChange={setVramGb} min={0} max={200} step={1} unit={{ shown: "GB", spoken: "gigabytes" }} disabled={disabled} />
         )}
-        <NumberField id="hours-input" label="Hours" help="hours" value={hours} onChange={setHours} min={0.25} max={72} step={0.25} unit={{ shown: "h", spoken: "hours" }} disabled={disabled} />
+        <NumberField id="hours-input" error={errorOf("hours")} label="Hours" help="hours" value={hours} onChange={setHours} min={0.25} max={72} step={0.25} unit={{ shown: "h", spoken: "hours" }} disabled={disabled} />
         <Label help="regions" htmlFor="regions-input">
           Regions
         </Label>
         <input
           id="regions-input"
           type="text"
-          aria-describedby="help-regions"
+          aria-describedby={errorOf("regions") ? "regions-error help-regions" : "help-regions"}
+          aria-invalid={errorOf("regions") ? true : undefined}
           className={`${INPUT} w-full`}
           placeholder="Any"
           value={regions}
           disabled={disabled}
           onChange={(e) => setRegions(e.target.value)}
         />
+        {errorOf("regions") && <FieldError id="regions-error" text={errorOf("regions")!} />}
       </div>
 
       {/* The spending limits, set apart from the machine by a rule. */}
       <div className={`${ROWS} border-t border-rule pt-4`}>
-        <NumberField id="budget-input" label="Budget" help="budget" value={budget} onChange={(n) => setBudget(n)} min={0.01} max={20} step={0.25} dollar disabled={disabled} />
-        <NumberField id="rate-input" label="Hourly limit" help="rate" value={rate} onChange={setRate} min={0.001} max={Number.isFinite(budget) ? budget : 20} step={0.01} dollar unit={{ shown: "/h", spoken: "an hour" }} disabled={disabled} />
+        <NumberField id="budget-input" error={errorOf("budget")} label="Budget" help="budget" value={budget} onChange={(n) => setBudget(n)} min={0.01} max={20} step={0.25} dollar disabled={disabled} />
+        <NumberField id="rate-input" error={errorOf("rate")} label="Hourly limit" help="rate" value={rate} onChange={setRate} min={0.001} max={Number.isFinite(budget) ? budget : 20} step={0.01} dollar unit={{ shown: "/h", spoken: "an hour" }} disabled={disabled} />
         {/* Whose money pays. Your own wallet approves each payment itself, so that choice always asks first. */}
         <div className="col-span-2 space-y-2 pt-1">
           <Label help="payFrom" forId="pay-from-choice">
@@ -482,7 +493,7 @@ export function NeedForm(props: {
             {comparing ? "Comparing…" : "Compare prices"}
           </button>
           {reason && (
-            <span id="start-reason" className="min-w-0 text-foreground">
+            <span id="start-reason" className="min-w-0 text-[14px] leading-5 text-foreground">
               {reason}
             </span>
           )}

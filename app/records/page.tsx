@@ -234,7 +234,7 @@ export default function RecordsPage() {
       <div className="shrink-0 pt-2">
         {/* The gateway sits beside the heading: when it arrives, nothing below it moves. */}
         <div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-1">
-          <h1 className="text-[20px] leading-[26px] font-semibold">
+          <h1 className="text-[28px] leading-[34px] font-semibold tracking-[-0.015em]">
             {count} on Arweave{where}
           </h1>
           {data?.gatewayUrl && (
@@ -280,7 +280,7 @@ export default function RecordsPage() {
           type="text"
           aria-label="Search records"
           className={`${INPUT} basis-full sm:flex-1 sm:basis-48`}
-          placeholder="Search"
+          placeholder="Search records"
           value={needle}
           onChange={(e) => setNeedle(e.target.value)}
         />
@@ -303,7 +303,25 @@ export default function RecordsPage() {
       )}
       {data?.records && !loading && (
         <div className="pb-4">
-          {shown.length === 0 && <div className="pt-4 text-muted">{records.length === 0 ? "No records here yet." : "Nothing matches those filters."}</div>}
+          {shown.length === 0 &&
+            (records.length === 0 ? (
+              <p className="pt-6 text-muted">No records here yet. Your agent&apos;s payments, refusals and failures will show up here.</p>
+            ) : (
+              <div className="flex flex-col items-start gap-3 pt-6">
+                <p className="text-foreground">Nothing matches those filters.</p>
+                <button
+                  type="button"
+                  className={BTN}
+                  onClick={() => {
+                    setOutcome("all");
+                    setAgent("");
+                    setNeedle("");
+                  }}
+                >
+                  Clear filters
+                </button>
+              </div>
+            ))}
           {shown.map((r) => {
             const check = checkOf(r);
             const unchecked = check.state === "unchecked";
@@ -332,23 +350,34 @@ export default function RecordsPage() {
                 <div className="min-w-0">
                   <div className="font-medium text-foreground">{sentence(moneyCopy(headline))}</div>
                   {r.reason && <div className="text-muted">{sentence(moneyCopy(r.reason))}</div>}
-                  {r.paymentTx && (
-                    <div className="text-muted">
-                      Payment transaction{" "}
-                      {(() => {
+                  {/* Where it comes from: ids are shortened, with the whole one in the title and behind the link. */}
+                  <div className="mt-1 flex flex-wrap items-baseline gap-x-4 gap-y-1 text-[12px] leading-4 text-muted">
+                    {r.subject && <span className={`break-all ${MONO}`}>{shortAgent(r.subject)}</span>}
+                    {r.paymentTx &&
+                      (() => {
                         const href = solscanUrlForCluster(r.paymentTx, r.paymentCluster);
-                        const sig = <span className={`text-foreground [overflow-wrap:anywhere] ${MONO}`}>{r.paymentTx}</span>;
+                        const text = (
+                          <>
+                            Payment <span className="font-mono">{shortId(r.paymentTx)}</span>
+                          </>
+                        );
                         return href ? (
-                          <a href={href} target="_blank" rel="noreferrer">
-                            {sig}
+                          <a href={href} target="_blank" rel="noreferrer" title={r.paymentTx}>
+                            {text}
                           </a>
                         ) : (
-                          sig
+                          <span title={r.paymentTx}>{text}</span>
                         );
                       })()}
-                    </div>
-                  )}
-                  {r.subject && <div className={`mt-0.5 break-all text-muted ${MONO}`}>{shortAgent(r.subject)}</div>}
+                    <a href={r.rawUrl} target="_blank" rel="noreferrer" title={r.id}>
+                      Raw record <span className="font-mono">{shortId(r.id)}</span>
+                    </a>
+                    {r.explorerUrl && (
+                      <a href={r.explorerUrl} target="_blank" rel="noreferrer">
+                        Explorer
+                      </a>
+                    )}
+                  </div>
                 </div>
                 <div>
                   <div
@@ -379,17 +408,7 @@ export default function RecordsPage() {
                 <div className="text-[12px] leading-5 text-muted tabular-nums lg:text-right">
                   {when(r.issuedAt) ?? when(r.anchoredAt) ?? "Date not on record"}
                 </div>
-                <div className="min-w-0 space-y-1.5 text-[12px] leading-4 lg:col-span-3 lg:col-start-2">
-                  <div className="flex flex-wrap gap-x-4 gap-y-1">
-                    <a href={r.rawUrl} target="_blank" rel="noreferrer" title={r.id}>
-                      Raw record <span className="font-mono">{shortId(r.id)}</span>
-                    </a>
-                    {r.explorerUrl && (
-                      <a href={r.explorerUrl} target="_blank" rel="noreferrer">
-                        Explorer
-                      </a>
-                    )}
-                  </div>
+                <div className="min-w-0 text-[12px] leading-4 lg:col-span-3 lg:col-start-2">
                   <details className="group">
                     <summary className="flex w-fit cursor-pointer list-none items-baseline gap-1.5 text-muted hover:text-foreground [&::-webkit-details-marker]:hidden">
                       <span aria-hidden className="inline-block w-3 text-center text-foreground">

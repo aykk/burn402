@@ -316,6 +316,21 @@ export function listJoin(items: string[], word: "and" | "or" = "and"): string {
   return `${items.slice(0, -1).join(", ")} ${word} ${items[items.length - 1]}`;
 }
 
+/** Sellers send provider names as lower-case ids. These are the ones whose name is not just the id with a capital. */
+const PROVIDER_NAMES: Record<string, string> = { digitalocean: "DigitalOcean", runpod: "RunPod", vast: "Vast.ai", "gpu-pool": "GPU pool" };
+
+/** A provider id as its name: "vultr" is "Vultr", "cloud-a" is "Cloud A". An id with capitals already is left as it came. */
+export function providerName(id: string): string {
+  const known = PROVIDER_NAMES[id.toLowerCase()];
+  if (known) return known;
+  if (id !== id.toLowerCase()) return id;
+  return id
+    .split(/[-_ ]+/)
+    .filter(Boolean)
+    .map((w, i) => (i === 0 || w.length === 1 ? w[0].toUpperCase() + w.slice(1) : w))
+    .join(" ");
+}
+
 /** Providers by their short names in running text; the table uses the full source label. */
 const SOURCE_SHORT: Record<PriceSource, string> = { vultr: "Vultr", vast: "Vast.ai", runpod: "RunPod", akash: "Akash" };
 const shortName = (s: { source: PriceSource; label: string }) => SOURCE_SHORT[s.source] ?? s.label;

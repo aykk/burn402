@@ -4,10 +4,10 @@
 export function Fold({ label, open, onToggle }: { label: string; open: boolean; onToggle: () => void }) {
   return (
     <button
-      className="text-[12px] leading-4 text-muted underline decoration-1 underline-offset-[3px] hover:text-foreground"
+      type="button"
+      className="py-0.5 text-[14px] leading-5 text-muted underline decoration-1 underline-offset-[3px] hover:text-foreground"
       aria-expanded={open}
       onClick={onToggle}
-      style={{ background: "none", border: "none", padding: 0 }}
     >
       {open ? "Hide" : "Show"} {label}
     </button>
