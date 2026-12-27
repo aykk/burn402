@@ -1,6 +1,6 @@
 # Handover: December 2026 upgrade
 
-Branch `upgrade-2026-12`, made from `x402-market` (`631805f`). Local only, nothing pushed. Written 2026-12-23.
+Branch `upgrade-2026-12`, made from `x402-market` (`631805f`). Local only, nothing pushed. Written 2026-12-23, updated 2026-12-26.
 
 ## What changed
 
@@ -21,19 +21,33 @@ Branch `upgrade-2026-12`, made from `x402-market` (`631805f`). Local only, nothi
    matched the old on 1,500 random simulated markets. Payment code is unchanged, and the retry at pay time still asks
    one by one.
 
+7. **The Records page is faster and finds everything** (`lib/anchor/arweave.ts`, `lib/anchor/reader.ts`). It read only the
+   first page of search results and downloaded every record again each time. Now it reads every page, and keeps downloaded
+   records in `.burn402/arweave/` (they never change; the folder is not in git). If Arweave cannot be read, the last
+   good list is shown with the error and its date. A network picked while the page is still loading stays picked.
+8. **The price comparison no longer misses Vast.ai's cheap large GPUs** (`lib/market/prices/fetch.ts`). It asked for one list of
+   the cheapest offers, so big GPUs were cut off. It now asks in five fixed memory bands. The size searched for is still
+   never sent.
+9. **Smaller fixes:** the real market says "on Base" with an Ethereum wallet (it always said Solana). `wallet-test.ts` prints
+   PASS only when the payment came from the visitor and the machine was really released. `vitest.config.mts` is new, so
+   tests can load the app's routes; the records route now has tests.
+
 The app has no AI prompts or model names, so there was nothing to move off Opus 5.5.
 
 ## Before and after
 
 | | Before | After |
 |---|---|---|
-| Tests | 945 passed, 4 skipped | 966 passed, 4 skipped |
+| Tests | 945 passed, 4 skipped | 985 passed, 4 skipped |
 | `npm audit` | 5 | 0 |
 | Real seller, free quote for a server | refused (400) | quoted, both providers (and one `cloud-a` GPU) |
 | Quoting, real seller, 3 free quotes (one run each) | 14.4 s | 4.7 s |
 | Quoting, simulated seller, 1 s per quote | 3.0 s | 1.0 s |
 | The same, best region out of stock (5 quotes asked) | 5.0 s | 2.0 s |
 | Solana rental on devnet, through the app | not run before the upgrade | passes |
+| Mainnet records, first read after a restart (115 records) | 27 s | about 5 s once records are kept |
+| Cheapest 48 GB GPU shown by the comparison | $0.590 (RunPod) | $0.244 (Vast.ai) |
+| Cheapest 80 GB GPU shown by the comparison | $1.070 (Akash) | $0.339 (Vast.ai) |
 | Base rental on Base Sepolia, through the app | stops at payment | stops at payment (no test USDC) |
 
 ## Not proven
@@ -43,9 +57,12 @@ The app has no AI prompts or model names, so there was nothing to move off Opus 
 - No real-money purchase and no real MetaMask signature was made in this upgrade.
 - "Look for my machine" was checked in the browser with a stand-in wallet and simulated server answers; the server side
   is covered by unit tests.
-- Quoting three at a time was not run through the app in a browser, and no rental was made with it. It was checked with
-  unit tests, the comparison above and free quotes from the real seller.
-- The `revoke` and `visitor` variants of the wallet test were not run.
+- The `visitor` variant of the wallet test was not run: it needs `npm run public`, which puts the app on the internet.
+- The "on Base" wording was not seen in the browser (it needs an Ethereum wallet connected).
+- The old records list with an error was seen in the browser with a faked answer, and is covered by route tests.
+
+Checked on 2026-12-26: a full test-market rental in the browser with three quotes at a time (approve, pay on devnet, machine
+ready, destroy), the overspend test (5 of 5 blocked), and the wallet test, both the full rental and `revoke`.
 
 ## Still open
 
@@ -54,6 +71,12 @@ The app has no AI prompts or model names, so there was nothing to move off Opus 
 - "The same machine direct from Vultr" no longer appears for the real seller, because it hides who it resells. The
   comparison with other providers still works.
 - The seller's order endpoint sometimes takes up to 60 s.
+- **The testnet Arweave gateway (`https://ar-io.dev`) was down on 2026-12-26** (error 504), so testnet records could not be read
+  and `lib/anchor/live.test.ts` fails. Nothing in the app causes it. The page shows the error after 20 to 60 s.
+- All 80 payment records on mainnet say "Signer not in this log": they were signed with an older key that this computer's
+  log does not have. The other 35 verify.
+- The comparison reads the 64 cheapest Vast.ai offers per band, so a need with many vCPUs or a named region can still miss
+  a dearer one.
 - Not decided: permanent hosting, per-wallet limits, SSH access for visitors, a refund rule.
 
 ## Next
