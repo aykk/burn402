@@ -372,7 +372,7 @@ export function NeedForm(props: {
         {/* Under the Market choice it belongs to. */}
         {market === "real" && (
           <p id="real-line" className="text-foreground">
-            Real USDC (digital dollars on Solana) and a real machine. You approve every payment.
+            Real USDC (digital dollars on {onBase ? "Base" : "Solana"}) and a real machine. You approve every payment.
           </p>
         )}
       </div>

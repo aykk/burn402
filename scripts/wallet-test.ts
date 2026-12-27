@@ -186,12 +186,19 @@ async function main() {
   say("error", run.error ?? run.refusal?.detail ?? "none");
   say("attempts", JSON.stringify(run.attempts.slice(-3)));
   say("stand-in wallet USDC before", Number(before!.atomic) / 1e6, "after", Number(after!.atomic) / 1e6, "left approved", Number(after!.delegated) / 1e6);
+  const paid = run.phase === "ready" && run.payment?.status === "confirmed" && run.payment.payer === visitor.address;
+  let gone = false;
   if (run.phase === "ready") {
     const destroyed = await app("/api/market/destroy", { run: run.id });
-    await sleep(4000);
-    say("destroy:", destroyed.status, (await app("/api/demo/state")).market.phase);
+    let phase = "";
+    for (let i = 0; i < 20 && !gone; i++) {
+      phase = (await app("/api/demo/state")).market.phase;
+      gone = destroyed.status === 200 && phase === "released";
+      if (!gone) await sleep(1000);
+    }
+    say("destroy:", destroyed.status, phase, destroyed.error ?? "");
   }
-  say(run.phase === "ready" && run.payment?.status === "confirmed" && run.payment.payer === visitor.address ? "RESULT: PASS" : "RESULT: FAIL");
+  say(paid && gone ? "RESULT: PASS" : "RESULT: FAIL");
 }
 
 main().catch((e) => {
