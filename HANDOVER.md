@@ -47,6 +47,9 @@ Branch `upgrade-2026-12`, made from `x402-market` (`631805f`). Local only, nothi
     tunnel program, the running app). It only reads.
 13. **Records say "Couldn't check" when the identity log is off**, with "Check again". Before, they said in red that the signer
     was not in the log. A record is still never shown as verified without the log.
+14. **A purchase record is "Verified" only if three things hold**: the text shown is the text that was signed, the signer is this
+    app's broker or ops agent, and it was uploaded by the broker's wallet (`lib/verify/transaction.ts`). Before, a stranger could
+    put a real signature beside other text. One malformed record can no longer stop the list or the page.
 
 The app has no AI prompts or model names, so there was nothing to move off Opus 5.5.
 
@@ -54,7 +57,7 @@ The app has no AI prompts or model names, so there was nothing to move off Opus 
 
 | | Before | After |
 |---|---|---|
-| Tests | 945 passed, 4 skipped | 1003 passed, 4 skipped |
+| Tests | 945 passed, 4 skipped | 1006 passed, 4 skipped |
 | `npm audit` | 5 | 0 |
 | Real seller, free quote for a server | refused (400) | quoted, both providers (and one `cloud-a` GPU) |
 | Quoting, real seller, 3 free quotes (one run each) | 14.4 s | 4.7 s |

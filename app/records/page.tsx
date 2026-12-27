@@ -7,6 +7,7 @@ import { isUnreachable } from "../components/verify-state";
 import { Segmented } from "@/app/components/Segmented";
 import { solscanUrlForCluster } from "@/app/components/market-copy";
 import { usd2, usd4 } from "@/app/components/format";
+import { textOrNull, when } from "@/app/components/record-fields";
 import { usdPaid } from "@/app/components/record-words";
 import { BTN, INPUT, MONO, TEXT_BTN } from "@/app/components/ui";
 import { useEffect, useState } from "react";
@@ -120,12 +121,6 @@ function moneyCopy(text: string): string {
   return text
     .replace(/provisioned \$?([\d.]+)\/hr against mandate rate \$?([\d.]+)\/hr/i, (_, a: string, b: string) => `provisioned at ${usd4(Number(a))} an hour against a ${usd2(Number(b))} limit`)
     .replace(/\$?(\d+\.\d+) USDC/g, (_, n: string) => `${usdPaid(Number(n))} USDC`);
-}
-
-function when(seconds: number | null): string | null {
-  if (seconds === null || !Number.isFinite(seconds)) return null;
-  const at = new Date(seconds * 1000);
-  return `${at.toISOString().slice(0, 10)} ${at.toISOString().slice(11, 19)} UTC`;
 }
 
 /** One record. Its text comes from a public store anyone can write to, so each row stands or falls alone. */
@@ -331,7 +326,7 @@ export default function RecordsPage() {
   }, [network, attempt]);
 
   const records = data?.records ?? [];
-  const agents = [...new Set(records.map((r) => r.subject ?? "").filter(Boolean))].sort();
+  const agents = [...new Set(records.map((r) => textOrNull(r.subject)).filter((s) => s !== null))].sort();
   const shown = records.filter(
     (r) =>
       (outcome === "all" || (r.outcome.tone === outcome && r.kind !== "conversation")) &&

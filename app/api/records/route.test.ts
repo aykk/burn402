@@ -1,8 +1,14 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { exportJWK, generateKeyPair } from "jose";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { arweaveAddress } from "@/lib/anchor";
+import { kidFor, signJws, toCompact } from "@/lib/mandate";
 import { GET } from "./route";
+
+const runtime = vi.hoisted(() => ({ current: null as unknown }));
+vi.mock("@/lib/demo/session", () => ({ getRuntime: async () => runtime.current }));
 
 const HOUR = 60 * 60_000;
 const root = process.cwd();
@@ -63,4 +69,50 @@ test("a list under a minute old is sent without asking Arweave", async () => {
   expect(body.records).toEqual([{ id: "old" }]);
   expect(body.error).toBeUndefined();
   expect(asked).toBe(0);
+});
+
+/** An agent with its own key. */
+async function agent(name: string) {
+  const { privateKey, publicKey } = await generateKeyPair("EdDSA", { crv: "Ed25519", extractable: true });
+  const publicJwk = await exportJWK(publicKey);
+  return { name, publicJwk, privateJwk: await exportJWK(privateKey), key: { kid: await kidFor(publicJwk), privateKey } };
+}
+
+test("a purchase record is verified only when its text, its signer and its uploader are all right, and a malformed one harms no other", async () => {
+  const [broker, ops, other] = await Promise.all(["broker", "ops", "other"].map((n) => agent(`ans://v1.0.0.${n}.burn402.xyz`)));
+  const everyone = [broker, ops, other];
+  runtime.current = { actors: { broker, ops }, directory: { resolve: async (iss: string) => ({ keys: everyone.filter((a) => a.name === iss).map((a) => a.publicJwk) }) } };
+
+  const facts = { at: 1798394400, subject: ops.name, plan: "vc2-1c-1gb", outcome: "accepted", usd: 0.01, reason: null, tx: "real" };
+  const record = async (by: typeof broker, change: object = {}) => {
+    const transaction = { iss: by.name, ...facts };
+    const jws = toCompact(await signJws(transaction, by.key as never, "transaction+jws"));
+    return { schema: "burn402/transaction-v1", transaction: { ...transaction, ...change }, jws };
+  };
+  const id = (n: number) => String(n).padEnd(43, "x");
+  const stored: { id: string; body: object; from: typeof broker; schema?: string }[] = [
+    { id: id(1), body: await record(broker), from: broker },
+    { id: id(2), body: await record(ops), from: broker },
+    { id: id(3), body: await record(broker, { usd: 5000, tx: "forged" }), from: broker },
+    { id: id(4), body: await record(other), from: broker },
+    { id: id(5), body: await record(broker), from: other },
+    { id: id(6), body: await record(broker, { subject: { a: 1 }, at: 1e300 }), from: other },
+    { id: id(7), body: { ...(await record(broker)), transaction: undefined }, from: broker },
+  ];
+  const fetched = async (input?: unknown, init?: RequestInit) => {
+    const hit = stored.find((r) => String(input).includes(r.id));
+    if (hit) return Response.json(hit.body);
+    const wants = String(init?.body).includes("transaction-v1");
+    const edges = wants
+      ? stored.map((r) => ({ cursor: r.id, node: { id: r.id, owner: { key: "<not-found>", address: arweaveAddress(r.from.publicJwk.x!) }, tags: [], block: null } }))
+      : [];
+    return Response.json({ data: { transactions: { pageInfo: { hasNextPage: false }, edges } } });
+  };
+  const { body } = await get(null, fetched as () => Promise<Response>);
+  expect(body.error).toBeUndefined();
+  const all = body.records as unknown as { id: string; verified: boolean; subject: unknown; issuedAt: unknown; steps: { name: string; ok: boolean }[] }[];
+  const result = Object.fromEntries(all.map((r) => [r.id[0], r.verified || r.steps.find((s) => !s.ok)?.name]));
+  expect(result).toEqual({ 1: true, 2: true, 3: "signed text", 4: "signer", 5: "arweave owner", 6: "signed text", 7: "signed text" });
+  const odd = all.find((r) => r.id === id(6))!;
+  expect([odd.subject, odd.issuedAt]).toEqual([null, null]);
 });

@@ -1,15 +1,16 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isAnsError, logDidNotAnswer, parseRootKeys } from "@/lib/ans";
-import { APP_NAME, CONVERSATION_SCHEMA, recordReader, SCHEMA, TRANSACTION_SCHEMA, TRANSACTION_TYP, TurboGateway, type Network } from "@/lib/anchor";
+import { APP_NAME, CONVERSATION_SCHEMA, recordReader, SCHEMA, TRANSACTION_SCHEMA, TRANSACTION_TYP, TurboGateway, type ArweaveItem, type Network } from "@/lib/anchor";
 import { getRuntime } from "@/lib/demo/session";
 import { withoutPaths } from "@/lib/demo/snapshot";
 import { accessVerdict, headersOf } from "@/lib/market/access";
 import { isOwner } from "@/lib/market/session";
 import { clusterOf } from "@/lib/market/record";
+import { secondsOrNull, textOrNull } from "@/app/components/record-fields";
 import { recordWords } from "@/app/components/record-words";
 import { fromCompact, verifyJws } from "@/lib/mandate";
-import { DEFAULT_BROKER, verifyAnchoredConversation, verifyAnchoredVerdict } from "@/lib/verify";
+import { DEFAULT_BROKER, transactionProblem, verifyAnchoredConversation, verifyAnchoredVerdict } from "@/lib/verify";
 
 export const dynamic = "force-dynamic";
 
@@ -189,8 +190,34 @@ async function load(network: Network, fqdn: string | null): Promise<{ status: nu
       return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
     };
 
+    /** Anyone can write a record, so each is read alone: a malformed one is listed as failed and never stops the others. */
+    const each = (items: ArweaveItem[], kind: StoredRecord["kind"], schema: string, read: (item: ArweaveItem) => Promise<StoredRecord>) =>
+      items.map(async (item): Promise<StoredRecord> => {
+        const anchoredAt = secondsOrNull(item.blockAt);
+        try {
+          const r = await read(item);
+          return { ...r, issuedAt: secondsOrNull(r.issuedAt), anchoredAt, subject: textOrNull(r.subject), reason: textOrNull(r.reason) };
+        } catch (error) {
+          return {
+            id: item.id,
+            schema,
+            kind,
+            headline: "this record could not be read",
+            rawUrl: `${search.gatewayUrl}/${item.id}`,
+            explorerUrl: EXPLORER[network](item.id),
+            issuedAt: null,
+            anchoredAt,
+            subject: null,
+            reason: null,
+            outcome: { label: "could not be read", tone: "bad" },
+            verified: false,
+            steps: [{ name: "record", ok: false, detail: withoutPaths((error as Error).message) }],
+          };
+        }
+      });
+
     const checked: StoredRecord[] = await Promise.all([
-      ...verdicts.map(async (item): Promise<StoredRecord> => {
+      ...each(verdicts, "verdict", SCHEMA, async (item) => {
         const report = await verifyAnchoredVerdict({ gateway, txid: item.id, tlRootKeys: rootKeys, trustedBrokers: [DEFAULT_BROKER] });
         return {
           id: item.id,
@@ -208,7 +235,7 @@ async function load(network: Network, fqdn: string | null): Promise<{ status: nu
           steps: report.steps,
         };
       }),
-      ...transactions.map(async (item): Promise<StoredRecord> => {
+      ...each(transactions, "transaction", TRANSACTION_SCHEMA, async (item) => {
         const steps: Step[] = [];
         let issuedAt = seconds(tagOf(item.tags, "Issued-At"));
         let subject = tagOf(item.tags, "Subject-FQDN");
@@ -245,8 +272,15 @@ async function load(network: Network, fqdn: string | null): Promise<{ status: nu
           if (body.jws) {
             const rt = await getRuntime();
             const checkedJws = await verifyJws(fromCompact(body.jws), (iss) => keysOrNoAnswer(rt.directory, iss), TRANSACTION_TYP);
-            verified = true;
             steps.push({ name: "signature", ok: true, detail: `signed by ${checkedJws.iss}, key sealed in the ANS transparency log` });
+            const { broker, ops } = rt.actors;
+            const uploaderKeys = (await keysOrNoAnswer(rt.directory, broker.name)).map((k) => k.x);
+            const problem = transactionProblem({ shown: body.transaction, signed: checkedJws, item, signers: [broker.name, ops.name], uploaderKeys });
+            if (problem) steps.push({ ...problem, ok: false });
+            else {
+              steps.push({ name: "arweave owner", ok: true, detail: "uploaded by this app's wallet, and the text shown is the text that was signed" });
+              verified = true;
+            }
           }
         } catch (error) {
           if (logDidNotAnswer(error)) steps.push({ name: step, ok: false, detail: "the identity log did not answer, so the signer could not be looked up", unreachable: true });
@@ -270,7 +304,7 @@ async function load(network: Network, fqdn: string | null): Promise<{ status: nu
           paymentCluster,
         };
       }),
-      ...conversations.map(async (item): Promise<StoredRecord> => {
+      ...each(conversations, "conversation", CONVERSATION_SCHEMA, async (item) => {
         const report = await verifyAnchoredConversation({ gateway, txid: item.id, tlRootKeys: rootKeys });
         const withheld = report.turns.filter((t) => t.state === "withheld").length;
         const messages = report.record?.messages.length ?? Number(tagOf(item.tags, "Message-Count") ?? 0);
