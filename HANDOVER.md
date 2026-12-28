@@ -1,6 +1,6 @@
 # Handover: December 2026 upgrade
 
-Branch `upgrade-2026-12`, made from `x402-market` (`631805f`). Local only, nothing pushed. Written 2026-12-23, updated 2026-12-27.
+Branch `upgrade-2026-12`, made from `x402-market` (`631805f`). Local only, nothing pushed. Written 2026-12-23, updated 2026-12-28.
 
 ## What changed
 
@@ -50,6 +50,13 @@ Branch `upgrade-2026-12`, made from `x402-market` (`631805f`). Local only, nothi
 14. **A purchase record is "Verified" only if three things hold**: the text shown is the text that was signed, the signer is this
     app's broker or ops agent, and it was uploaded by the broker's wallet (`lib/verify/transaction.ts`). Before, a stranger could
     put a real signature beside other text. One malformed record can no longer stop the list or the page.
+15. **The Records list can no longer be wiped or silently shortened** (`app/api/records/route.ts`). On 2026-12-27 the testnet
+    gateway answered with an empty list, and the app saved it over the good one. Now an empty answer does not replace a list
+    that has records. If the search leaves some out, they are kept from the earlier read, checked again through every
+    step like the others, marked "From an earlier read", and counted at the top.
+16. **`npm run ready` and `npm run public` check the public address itself.** Before, both could report an address that did not
+    exist. `npm run public` asks Cloudflare's name server, tries a second address if the first is not published, and says
+    "NOT REACHABLE YET" if neither is. The app still starts on this computer.
 
 The app has no AI prompts or model names, so there was nothing to move off Opus 5.5.
 
@@ -57,7 +64,7 @@ The app has no AI prompts or model names, so there was nothing to move off Opus 
 
 | | Before | After |
 |---|---|---|
-| Tests | 945 passed, 4 skipped | 1006 passed, 4 skipped |
+| Tests | 945 passed, 4 skipped | 1013 passed, 4 skipped |
 | `npm audit` | 5 | 0 |
 | Real seller, free quote for a server | refused (400) | quoted, both providers (and one `cloud-a` GPU) |
 | Quoting, real seller, 3 free quotes (one run each) | 14.4 s | 4.7 s |
@@ -76,11 +83,18 @@ The app has no AI prompts or model names, so there was nothing to move off Opus 
 - No real-money purchase and no real MetaMask signature was made in this upgrade.
 - "Look for my machine" was checked in the browser with a stand-in wallet and simulated server answers; the server side
   is covered by unit tests.
-- The `visitor` variant of the wallet test was not run: it needs `npm run public`, which puts the app on the internet.
+- No real GPU has been rented with real money in this upgrade. GPU rentals were tested on the test market (simulated machines).
+- The live Arweave upload test was not run (it stores a permanent record), and the site was not opened on a real phone.
 - The "on Base" wording was not seen in the browser (it needs an Ethereum wallet connected).
 - The old records list with an error was seen in the browser with a faked answer, and is covered by route tests.
 - The crash fallback for the list of open purchases was not seen in the browser (the same code was, in five other places).
 - The new design was not seen for a run that failed, nor for real-money and visitor-wallet runs past the form.
+
+Checked on 2026-12-28: tests, types and lint; the live mainnet records (115 read, 35 verified); the Records page with two real
+records hidden from the search answer (both kept, checked again and marked), at desktop and phone width.
+
+Also on 2026-12-27, on the test market: a visitor's rental through the public address (`npm run wallet:test -- 0 visitor`),
+an owner's CPU rental and an owner's 16 GB GPU rental (A16) passed, and a GPU above the budget was refused.
 
 Checked on 2026-12-27, in the browser at phone, tablet and desktop widths: a test-market rental (approve, machine ready,
 destroy), a refused run, Compare prices, Records, and the overspend test (5 of 5 blocked). No text on the three pages was
@@ -100,9 +114,12 @@ ready, destroy), the overspend test (5 of 5 blocked), and the wallet test, both 
 - "The same machine direct from Vultr" no longer appears for the real seller, because it hides who it resells. The
   comparison with other providers still works.
 - The seller's order endpoint sometimes takes up to 60 s.
-- **The testnet Arweave gateway (`https://ar-io.dev`) was down on 2026-12-26** (error 504), so testnet records could not be read
-  and `lib/anchor/live.test.ts` fails. Nothing in the app causes it. The page shows the error after 20 to 60 s.
-  It answered again on 2026-12-27; the live test was not run again.
+- **The site cannot be reached from the internet right now.** The address made on 2026-12-27 stopped working within about a day.
+  Seven new Cloudflare quick tunnels on 2026-12-28 connected, but Cloudflare never published their addresses. The cause is not
+  proven; it looks like Cloudflare's free service. `npm run public` can be tried again later, but a free address does not last.
+- **The testnet Arweave gateway (`https://ar-io.dev`) lists none of this app's records** (seen 2026-12-27 and 2026-12-28). Its search
+  answers normally but empty, though the records can still be downloaded. So Records on testnet shows 0. The list saved
+  before was wiped by the old code. Mainnet records are not affected.
 - All 80 payment records on mainnet say "Signer not in this log": they were signed with an older key that this computer's
   log does not have. The other 35 verify.
 - The comparison reads the 64 cheapest Vast.ai offers per band, so a need with many vCPUs or a named region can still miss
@@ -111,8 +128,9 @@ ready, destroy), the overspend test (5 of 5 blocked), and the wallet test, both 
 
 ## Next
 
-1. Fund the stand-in wallet and prove the Base payment.
-2. Run `npm run test:live` now and then: it is what caught the seller's rename. It needs the ANS servers running.
-3. Larger updates left out: @x402/* 2.35, Next 16.5, React 19.3, @solana/kit 8.7, turbo-upload 0.7, TypeScript 7,
+1. Choose how to host the site. Cloudflare says free quick tunnels are for testing only.
+2. Fund the stand-in wallet and prove the Base payment.
+3. Run `npm run test:live` now and then: it is what caught the seller's rename. It needs the ANS servers running.
+4. Larger updates left out: @x402/* 2.35, Next 16.5, React 19.3, @solana/kit 8.7, turbo-upload 0.7, TypeScript 7,
    ESLint 10.
-4. `LAUNCH.md` is not committed. `config/ans/tl-root-keys.txt` stays uncommitted on purpose.
+5. `LAUNCH.md` is not committed. `config/ans/tl-root-keys.txt` stays uncommitted on purpose.
