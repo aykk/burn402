@@ -83,13 +83,16 @@ type StoredRecord = {
  * answer per network (and agent) is kept and shared by everyone asking: it is served at once while it is
  * under a minute old, and after that it is still served at once while a fresh read runs behind it. A
  * failed read never replaces a good answer; only the first read, or the first in six hours, makes anyone wait.
- * If that read fails, the last good list is still sent, along with the error and the time it was read.
+ * If a read fails, the last good list is still sent, along with the error and the time it was read. An answer
+ * that has lost every record of a kind the last list had counts as failed too: the gateway's search sometimes
+ * answers "none" for records that are still stored.
  */
 const FRESH_MS = 60_000;
 const KEEP_MS = 6 * 60 * 60_000;
 const MAX_CACHED = 24;
 type Answer = { status: number; body: unknown };
-type Cached = { good: { at: number; answer: Answer } | null; reading: Promise<Answer> | null; asked: number };
+/** `failed`: why the latest read failed, until one works. */
+type Cached = { good: { at: number; answer: Answer } | null; failed: string | null; reading: Promise<Answer> | null; asked: number };
 const cache: Map<string, Cached> = ((globalThis as unknown as { __burn402Records?: Map<string, Cached> }).__burn402Records ??= new Map());
 const FQDN_RE = /^[a-z0-9:/._-]{1,120}$/i;
 const TEST_FIXTURE = /^ans:\/\/v[\d.]+\.rogue-\d+\./;
@@ -116,6 +119,14 @@ function toDisk(network: Network, at: number, body: unknown): void {
   }
 }
 
+const kindsIn = (answer: Answer) => new Set(((answer.body as { records?: { kind?: string }[] }).records ?? []).map((r) => r.kind));
+
+/** Whether every record of some kind in `before` is gone from `after`. Records on Arweave are not deleted, so the search is at fault. */
+function lostAKind(before: Answer, after: Answer): boolean {
+  const kept = kindsIn(after);
+  return [...kindsIn(before)].some((kind) => !kept.has(kind));
+}
+
 export async function GET(request: Request) {
   const url = new URL(request.url);
   // the proxy applies this rule too; the route keeps its own check
@@ -131,7 +142,7 @@ export async function GET(request: Request) {
   if (!entry) {
     for (const [k, c] of cache) if (now - c.asked > KEEP_MS) cache.delete(k);
     if (cache.size >= MAX_CACHED) cache.delete(cache.keys().next().value!);
-    entry = { good: fqdn === null ? fromDisk(network) : null, reading: null, asked: now };
+    entry = { good: fqdn === null ? fromDisk(network) : null, failed: null, reading: null, asked: now };
     cache.set(key, entry);
   }
   entry.asked = now;
@@ -139,7 +150,10 @@ export async function GET(request: Request) {
   const good = held.good && now - held.good.at < KEEP_MS ? held.good : null;
   if (good && now - good.at < FRESH_MS) return Response.json(good.answer.body);
   held.reading ??= load(network, fqdn)
-    .then((answer) => {
+    .then((read) => {
+      const partial = read.status === 200 && held.good !== null && lostAKind(held.good.answer, read);
+      const answer = partial ? { status: 502, body: { network, fqdn, error: "its search left out records it listed before" } } : read;
+      held.failed = answer.status === 200 ? null : ((answer.body as { error?: string }).error ?? "no reason given");
       if (answer.status === 200) {
         held.good = { at: Date.now(), answer };
         if (fqdn === null) toDisk(network, held.good.at, answer.body);
@@ -150,11 +164,12 @@ export async function GET(request: Request) {
       held.reading = null;
     });
   // an older good answer is shown now; the read above replaces it for the next visitor
-  if (good) return Response.json(good.answer.body);
+  const saved = (from: Answer) => Response.json(held.failed === null ? from.body : { ...(from.body as object), error: held.failed });
+  if (good) return saved(good.answer);
   // A failed read is answered with 200 and an `error` field, which the page shows as "couldn't read". A 502
   // or 504 here would be replaced by the tunnel's own error page, and the page would get HTML it cannot read.
   const { status, body } = await held.reading;
-  if (status !== 200 && held.good) return Response.json({ ...(held.good.answer.body as object), error: (body as { error?: string }).error });
+  if (status !== 200 && held.good) return saved(held.good.answer);
   return Response.json(body);
 }
 

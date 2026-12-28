@@ -43,6 +43,12 @@ describe("TurboGateway.query", () => {
     await expect(gateway.query(tags)).rejects.toThrow("repeated a page");
   });
 
+  it("fails when an answer holds no list, instead of reading it as no records", async () => {
+    answers(Response.json({ data: { transactions: null } }), Response.json({}));
+    await expect(gateway.query(tags)).rejects.toThrow("no list of records");
+    await expect(gateway.query(tags)).rejects.toThrow("no list of records");
+  });
+
   it("says a connection that hangs timed out", async () => {
     answers(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
     await expect(gateway.query(tags)).rejects.toThrow(/^The operation timed out$/);

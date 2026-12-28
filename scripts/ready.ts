@@ -10,7 +10,7 @@ import { parsePlansFeed } from "../lib/market/catalog";
 import { NETWORKS } from "../lib/market/guard";
 import { baseReady, secretFor } from "../lib/market/session";
 import type { MarketId } from "../lib/market/types";
-import { report, sectionVerdict, walletFinding, type Finding, type Section } from "../lib/ready";
+import { addressFinding, report, sectionVerdict, walletFinding, type Finding, type Section } from "../lib/ready";
 import { base58Decode } from "../lib/x402/client";
 
 const RA = process.env.RA_URL ?? "http://localhost:18080";
@@ -114,6 +114,13 @@ function tunnel(): Finding {
   }
 }
 
+async function address(): Promise<Finding> {
+  const read = (file: string) => (existsSync(file) ? readFileSync(file, "utf8").trim() : "");
+  const host = read(".burn402/public-host") || null;
+  const answers = host !== null && (await get(`https://${host}/`).then((r) => r.ok, () => false));
+  return addressFinding(host, read(".burn402/tunnel.log").split("\n").slice(-6).join("\n"), answers);
+}
+
 async function main() {
   if (!existsSync(".env.local")) {
     console.log("There is no .env.local file here. Copy env.example to .env.local and fill it in.");
@@ -121,7 +128,7 @@ async function main() {
   }
   process.loadEnvFile(".env.local");
 
-  const [ans, store, testWallet, realWallet, plans, app, sellerOff] = await Promise.all([identity(), records(), wallet("test"), wallet("real"), seller(), site(), testSellerOff()]);
+  const [ans, store, testWallet, realWallet, plans, app, sellerOff, online] = await Promise.all([identity(), records(), wallet("test"), wallet("real"), seller(), site(), testSellerOff(), address()]);
   const receiver: Finding = process.env.SOLANA_RECEIVER_ADDRESS
     ? { name: "Test seller's address", status: "ok", note: "set" }
     : { name: "Test seller's address", status: "missing", note: "SOLANA_RECEIVER_ADDRESS is not set in .env.local" };
@@ -139,7 +146,7 @@ async function main() {
     { title: "Test market (test money, simulated machines)", findings: [testWallet, receiver, ...switchedOff, base] },
     { title: "Real market (real money)", findings: [plans, realWallet] },
     { title: "Purchase records (a rental works without them)", findings: [...ans, store] },
-    { title: "Public site (npm run public)", findings: [tunnel(), visitors] },
+    { title: "Public site (npm run public)", findings: [tunnel(), online, visitors] },
   ];
   console.log(report(sections));
   console.log(`\nThe app is ${app ? "running on http://127.0.0.1:3000" : "not running; npm run demo starts it"}.`);

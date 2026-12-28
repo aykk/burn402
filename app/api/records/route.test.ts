@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { exportJWK, generateKeyPair } from "jose";
@@ -14,9 +14,11 @@ const HOUR = 60 * 60_000;
 const root = process.cwd();
 let dir: string;
 
+const OLD = [{ id: "old", kind: "transaction" }];
+
 /** One request to a server that has just started in an empty folder, with an older list on disk or none. */
 async function get(savedAt: number | null, fetched: () => Promise<Response>) {
-  if (savedAt !== null) writeFileSync(join(dir, ".burn402", "records-testnet.json"), JSON.stringify({ at: savedAt, body: { network: "testnet", readAt: savedAt, records: [{ id: "old" }] } }));
+  if (savedAt !== null) writeFileSync(join(dir, ".burn402", "records-testnet.json"), JSON.stringify({ at: savedAt, body: { network: "testnet", readAt: savedAt, records: OLD } }));
   const fetchMock = vi.fn(fetched);
   vi.stubGlobal("fetch", fetchMock);
   const response = await GET(new Request("http://localhost:3000/api/records?network=testnet", { headers: { host: "localhost:3000" } }));
@@ -46,7 +48,7 @@ test("a list too old to trust is still sent when the fresh read fails, with the 
   const at = Date.now() - 7 * HOUR;
   const { status, body } = await get(at, down);
   expect(status).toBe(200);
-  expect(body.records).toEqual([{ id: "old" }]);
+  expect(body.records).toEqual(OLD);
   expect(body.readAt).toBe(at);
   expect(body.error).toContain("504");
 });
@@ -58,15 +60,58 @@ test("with no older list, a failed read is an error and no records", async () =>
   expect(body.records).toBeUndefined();
 });
 
+const NEW = "n".repeat(43);
+/** A gateway whose search lists one purchase record (its body cannot be read, which is that record's own failure). */
+const one = async (_url?: unknown, init?: RequestInit) => {
+  if (!init?.body) return new Response("", { status: 404 });
+  const edges = String(init.body).includes("transaction-v1") ? [{ cursor: "c", node: { id: NEW, owner: { key: "k" }, tags: [], block: null } }] : [];
+  return Response.json({ data: { transactions: { pageInfo: { hasNextPage: false }, edges } } });
+};
+const again = async () => (await (await GET(new Request("http://localhost:3000/api/records?network=testnet", { headers: { host: "localhost:3000" } }))).json()) as { error?: string; records?: { id: string }[] };
+const onDisk = () => JSON.parse(readFileSync(join(dir, ".burn402", "records-testnet.json"), "utf8")) as { body: { records: { id: string }[] } };
+
 test("a fresh read that works replaces the old list", async () => {
-  const { body } = await get(Date.now() - 7 * HOUR, empty);
+  const { body } = await get(Date.now() - 7 * HOUR, one as () => Promise<Response>);
+  expect(body.error).toBeUndefined();
+  expect(body.records!.map((r) => r.id)).toEqual([NEW]);
+  expect(onDisk().body.records.map((r) => r.id)).toEqual([NEW]);
+});
+
+test("a blank answer does not wipe the old list, in memory or on disk, and is reported", async () => {
+  const at = Date.now() - 7 * HOUR;
+  const { body } = await get(at, empty);
+  expect(body.records).toEqual(OLD);
+  expect(body.readAt).toBe(at);
+  expect(body.error).toContain("left out records");
+  expect(onDisk().body.records).toEqual(OLD);
+});
+
+test("a blank answer with no older list is an empty list, not an error", async () => {
+  const { body } = await get(null, empty);
   expect(body.error).toBeUndefined();
   expect(body.records).toEqual([]);
 });
 
+test("a read that fails behind a recent list is reported to the next visitor, until one works", async () => {
+  const { body } = await get(Date.now() - 2 * 60_000, down);
+  expect(body.records).toEqual(OLD);
+  expect(body.error).toBeUndefined();
+  await vi.waitFor(async () => {
+    const next = await again();
+    expect(next.error).toContain("504");
+    expect(next.records).toEqual(OLD);
+  });
+  vi.stubGlobal("fetch", one);
+  await vi.waitFor(async () => {
+    const next = await again();
+    expect(next.error).toBeUndefined();
+    expect(next.records!.map((r) => r.id)).toEqual([NEW]);
+  });
+});
+
 test("a list under a minute old is sent without asking Arweave", async () => {
   const { body, asked } = await get(Date.now() - 5_000, down);
-  expect(body.records).toEqual([{ id: "old" }]);
+  expect(body.records).toEqual(OLD);
   expect(body.error).toBeUndefined();
   expect(asked).toBe(0);
 });

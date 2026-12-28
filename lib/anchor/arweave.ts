@@ -123,7 +123,9 @@ export class TurboGateway implements ArweaveGateway {
     };
     if (body.errors) throw new Error(`graphql error: ${JSON.stringify(body.errors).slice(0, 300)}`);
     const found = body.data?.transactions;
-    const edges = found?.edges ?? [];
+    // an answer with no list in it is not an answer of "none"
+    if (!Array.isArray(found?.edges)) throw new Error("graphql error: the answer held no list of records");
+    const edges = found.edges;
     return {
       items: edges.map(({ node }) => ({
         id: node.id,
@@ -132,7 +134,7 @@ export class TurboGateway implements ArweaveGateway {
         tags: node.tags ?? [],
         blockAt: node.block?.timestamp ?? null,
       })),
-      next: found?.pageInfo?.hasNextPage === true ? (edges.at(-1)?.cursor ?? null) : null,
+      next: found.pageInfo?.hasNextPage === true ? (edges.at(-1)?.cursor ?? null) : null,
     };
   }
 

@@ -299,7 +299,7 @@ export default function RecordsPage() {
         if (!res.ok || body.error || !body.records) {
           setFailure({
             title: "Couldn't read the records from Arweave",
-            detail: `Arweave's gateway didn't answer (${body.error ?? `HTTP ${res.status}`}). This is usually brief; try again in a moment.`,
+            detail: `Arweave's gateway didn't give a full answer (${body.error ?? `HTTP ${res.status}`}). This is usually brief; try again in a moment.`,
           });
           // the site may still hold an older list; it is shown under the message, with its date
           setData(body.records?.length ? body : keepSameNetwork);
@@ -426,7 +426,10 @@ export default function RecordsPage() {
         <div className="pb-4">
           {shown.length === 0 &&
             (records.length === 0 ? (
-              <p className="pt-6 text-muted">No records here yet. Your agent&apos;s payments, refusals and failures will show up here.</p>
+              <p className="max-w-[64ch] pt-6 text-muted">
+                No records here yet. Your agent&apos;s payments, refusals and failures will show up here.
+                {data.network === "testnet" && " The test gateway can be slow to list a new record, and sometimes stops listing older ones."}
+              </p>
             ) : (
               <div className="flex flex-col items-start gap-3 pt-6">
                 <p className="text-foreground">Nothing matches those filters.</p>

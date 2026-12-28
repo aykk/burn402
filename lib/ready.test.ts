@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { report, sectionVerdict, walletFinding, type Finding } from "./ready";
+import { addressFinding, report, sectionVerdict, walletFinding, type Finding } from "./ready";
 
 const f = (status: Finding["status"]): Finding => ({ name: "x", status, note: "y" });
 
@@ -29,5 +29,15 @@ describe("sectionVerdict", () => {
 describe("report", () => {
   it("puts the verdict first, then each finding", () => {
     expect(report([{ title: "Test market", findings: [f("ok"), f("missing")] }])).toBe("Test market: not ready\n  OK           x: y\n  Missing      x: y");
+  });
+});
+
+describe("addressFinding", () => {
+  const dropped = "ERR Register tunnel error from server side error=\"Unauthorized: Tunnel not found\"";
+  it("says whether the public address works, was dropped, or was never opened", () => {
+    expect(addressFinding(null, "", false).status).toBe("optional");
+    expect(addressFinding("a.trycloudflare.com", dropped, true).status).toBe("ok");
+    expect(addressFinding("a.trycloudflare.com", dropped, false)).toMatchObject({ status: "missing", note: expect.stringContaining("npm run public opens a new address") });
+    expect(addressFinding("a.trycloudflare.com", "", false).status).toBe("unknown");
   });
 });
