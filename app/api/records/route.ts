@@ -76,6 +76,8 @@ type StoredRecord = {
   paymentTx?: string | null;
   /** The Solana cluster of `paymentTx`, when the record says (market purchases); null for older records. */
   paymentCluster?: "devnet" | "mainnet" | null;
+  /** The latest search left this record out; it is here because an earlier one listed it. */
+  unlisted?: true;
 };
 
 /**
@@ -85,13 +87,14 @@ type StoredRecord = {
  * failed read never replaces a good answer; only the first read, or the first in six hours, makes anyone wait.
  * If a read fails, the last good list is still sent, along with the error and the time it was read. Records on
  * Arweave are never deleted, but the gateway's search sometimes stops listing them (or answers "none"), so a
- * record the last list had is kept, and `missing` counts those.
+ * record the last list had is kept, checked again like the others, marked `unlisted`, and counted in `missing`.
  */
 const FRESH_MS = 60_000;
 const KEEP_MS = 6 * 60 * 60_000;
 const MAX_CACHED = 24;
-/** `listed`: the id of every record the search gave, those not shown included. */
-type Answer = { status: number; body: unknown; listed?: string[] };
+type Items = { [K in StoredRecord["kind"]]: ArweaveItem[] };
+/** `items`: what the search gave for every record, those not shown included, so each can be checked again if it is left out later. */
+type Answer = { status: number; body: unknown; items?: Items };
 /** `failed`: why the latest read failed, until one works. */
 type Cached = { good: { at: number; answer: Answer } | null; failed: string | null; reading: Promise<Answer> | null; asked: number };
 const cache: Map<string, Cached> = ((globalThis as unknown as { __burn402Records?: Map<string, Cached> }).__burn402Records ??= new Map());
@@ -103,18 +106,18 @@ const diskFile = (network: Network) => join(process.cwd(), ".burn402", `records-
 
 function fromDisk(network: Network): { at: number; answer: Answer } | null {
   try {
-    const saved = JSON.parse(readFileSync(diskFile(network), "utf8")) as { at?: unknown; body?: unknown };
+    const saved = JSON.parse(readFileSync(diskFile(network), "utf8")) as { at?: unknown; body?: unknown; items?: Items };
     if (typeof saved.at !== "number" || typeof saved.body !== "object" || saved.body === null) return null;
-    return { at: saved.at, answer: { status: 200, body: saved.body } };
+    return { at: saved.at, answer: { status: 200, body: saved.body, items: saved.items } };
   } catch {
     return null;
   }
 }
 
-function toDisk(network: Network, at: number, body: unknown): void {
+function toDisk(network: Network, at: number, { body, items }: Answer): void {
   try {
     mkdirSync(join(process.cwd(), ".burn402"), { recursive: true });
-    writeFileSync(diskFile(network), JSON.stringify({ at, body }));
+    writeFileSync(diskFile(network), JSON.stringify({ at, body, items }));
   } catch {
     // the list is still served from memory
   }
@@ -122,15 +125,19 @@ function toDisk(network: Network, at: number, body: unknown): void {
 
 const newestFirst = (a: StoredRecord, b: StoredRecord) => (b.issuedAt ?? b.anchoredAt ?? 0) - (a.issuedAt ?? a.anchoredAt ?? 0);
 
-/** A fresh list with the records of the last list that the search left out this time put back; `missing` says how many. */
-function withMissing(before: Answer | undefined, fresh: Answer): Answer {
-  if (fresh.status !== 200 || !before) return fresh;
-  const listed = new Set(fresh.listed);
-  const missing = ((before.body as { records?: StoredRecord[] }).records ?? []).filter((r) => !listed.has(r.id));
-  if (missing.length === 0) return fresh;
-  const { records } = fresh.body as { records: StoredRecord[] };
-  return { ...fresh, body: { ...(fresh.body as object), records: [...records, ...missing].sort(newestFirst), missing: missing.length } };
+/** The items the search gave now, then those of the last list that it left out. */
+function withLeftOut(now: ArweaveItem[], before: ArweaveItem[] | undefined): ArweaveItem[] {
+  const listed = new Set(now.map((item) => item.id));
+  return [...now, ...(before ?? []).filter((item) => !listed.has(item.id))];
 }
+
+/** A record kept from a list saved before its items were saved too: it cannot be checked again, so it is not called verified. */
+const uncheckable = (r: StoredRecord): StoredRecord => ({
+  ...r,
+  verified: false,
+  unlisted: true,
+  steps: [{ name: "arweave item", ok: false, detail: "Arweave's search no longer lists this record, so it could not be checked again", unreachable: true }],
+});
 
 export async function GET(request: Request) {
   const url = new URL(request.url);
@@ -154,13 +161,12 @@ export async function GET(request: Request) {
   const held = entry;
   const good = held.good && now - held.good.at < KEEP_MS ? held.good : null;
   if (good && now - good.at < FRESH_MS) return Response.json(good.answer.body);
-  held.reading ??= load(network, fqdn)
-    .then((read) => {
-      const answer = withMissing(held.good?.answer, read);
+  held.reading ??= load(network, fqdn, held.good?.answer)
+    .then((answer) => {
       held.failed = answer.status === 200 ? null : ((answer.body as { error?: string }).error ?? "no reason given");
       if (answer.status === 200) {
         held.good = { at: Date.now(), answer };
-        if (fqdn === null) toDisk(network, held.good.at, answer.body);
+        if (fqdn === null) toDisk(network, held.good.at, answer);
       }
       return answer;
     })
@@ -187,7 +193,7 @@ async function keysOrNoAnswer(directory: Awaited<ReturnType<typeof getRuntime>>[
   }
 }
 
-async function load(network: Network, fqdn: string | null): Promise<Answer> {
+async function load(network: Network, fqdn: string | null, before: Answer | undefined): Promise<Answer> {
   const search = new TurboGateway({ network });
   const rootKeys = parseRootKeys(readFileSync(join(process.cwd(), "config", "ans", "tl-root-keys.txt"), "utf8"));
 
@@ -195,11 +201,18 @@ async function load(network: Network, fqdn: string | null): Promise<Answer> {
   const query = [{ name: "App-Name", value: APP_NAME }];
 
   try {
-    const [verdicts, transactions, conversations] = await Promise.all([
+    const [verdictsNow, transactionsNow, conversationsNow] = await Promise.all([
       search.query([...query, { name: "Schema", value: SCHEMA }, ...subjectTag]),
       search.query([...query, { name: "Schema", value: TRANSACTION_SCHEMA }, ...subjectTag]),
       search.query([...query, { name: "Schema", value: CONVERSATION_SCHEMA }, ...subjectTag]),
     ]);
+
+    const listed = new Set([...verdictsNow, ...transactionsNow, ...conversationsNow].map((item) => item.id));
+    const verdicts = withLeftOut(verdictsNow, before?.items?.verdict);
+    const transactions = withLeftOut(transactionsNow, before?.items?.transaction);
+    const conversations = withLeftOut(conversationsNow, before?.items?.conversation);
+    const known = new Set([...verdicts, ...transactions, ...conversations].map((item) => item.id));
+    const uncheckables = ((before?.body as { records?: StoredRecord[] } | undefined)?.records ?? []).filter((r) => !known.has(r.id)).map(uncheckable);
 
     const gateway = recordReader(search, join(process.cwd(), ".burn402", "arweave"), [...verdicts, ...transactions, ...conversations]);
 
@@ -213,11 +226,13 @@ async function load(network: Network, fqdn: string | null): Promise<Answer> {
     const each = (items: ArweaveItem[], kind: StoredRecord["kind"], schema: string, read: (item: ArweaveItem) => Promise<StoredRecord>) =>
       items.map(async (item): Promise<StoredRecord> => {
         const anchoredAt = secondsOrNull(item.blockAt);
+        const unlisted = listed.has(item.id) ? {} : { unlisted: true as const };
         try {
           const r = await read(item);
-          return { ...r, issuedAt: secondsOrNull(r.issuedAt), anchoredAt, subject: textOrNull(r.subject), reason: textOrNull(r.reason) };
+          return { ...r, ...unlisted, issuedAt: secondsOrNull(r.issuedAt), anchoredAt, subject: textOrNull(r.subject), reason: textOrNull(r.reason) };
         } catch (error) {
           return {
+            ...unlisted,
             id: item.id,
             schema,
             kind,
@@ -345,13 +360,19 @@ async function load(network: Network, fqdn: string | null): Promise<Answer> {
       }),
     ]);
 
+    checked.push(...uncheckables);
     checked.sort(newestFirst);
     // The Arweave live test (lib/anchor/live.test.ts) writes a throwaway "no violation" verdict for an agent
     // named rogue-<time> on every run. Only those are left out, and only on testnet: a record is never hidden
     // by name alone, so nothing that says an agent broke a rule, no purchase, and nothing on mainnet can be
     // hidden by picking a name.
     const shown = checked.filter((r) => !(network === "testnet" && r.kind === "verdict" && r.outcome.tone === "good" && TEST_FIXTURE.test(r.subject ?? "")));
-    return { status: 200, body: { network, fqdn, gatewayUrl: search.gatewayUrl, query, readAt: Date.now(), records: shown }, listed: checked.map((r) => r.id) };
+    const missing = shown.filter((r) => r.unlisted).length;
+    return {
+      status: 200,
+      body: { network, fqdn, gatewayUrl: search.gatewayUrl, query, readAt: Date.now(), records: shown, missing },
+      items: { verdict: verdicts, transaction: transactions, conversation: conversations },
+    };
   } catch (error) {
     // this answer is cached and shared by every visitor, so it never names a folder on this computer
     return { status: 502, body: { network, fqdn, error: withoutPaths((error as Error).message) } };

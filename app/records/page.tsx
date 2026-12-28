@@ -31,6 +31,7 @@ type Record = {
   steps: Step[];
   paymentTx?: string | null;
   paymentCluster?: "devnet" | "mainnet" | null;
+  unlisted?: true;
 };
 type Response = { network: string; fqdn: string | null; gatewayUrl?: string; readAt?: number; records?: Record[]; missing?: number; error?: string };
 
@@ -178,6 +179,7 @@ function RecordRow({ r, production, onCheckAgain }: { r: Record; production: boo
               Explorer
             </a>
           )}
+          {r.unlisted && <span title="Arweave's latest search left this record out">From an earlier read</span>}
         </div>
       </div>
       <div>
@@ -426,7 +428,7 @@ export default function RecordsPage() {
         <div className="pb-4">
           {!!data.missing && (
             <p className="mt-4 max-w-[64ch] text-muted">
-              Arweave&apos;s search left out {data.missing} of these {records.length} records, so {data.missing === 1 ? "it is" : "they are"} shown from an earlier read.
+              Arweave&apos;s search left out {data.missing} of these {records.length} records, so {data.missing === 1 ? "it is" : "they are"} kept from an earlier read and marked below.
             </p>
           )}
           {shown.length === 0 &&

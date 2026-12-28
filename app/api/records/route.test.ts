@@ -22,7 +22,7 @@ async function get(savedAt: number | null, fetched: () => Promise<Response>) {
   const fetchMock = vi.fn(fetched);
   vi.stubGlobal("fetch", fetchMock);
   const response = await GET(new Request("http://localhost:3000/api/records?network=testnet", { headers: { host: "localhost:3000" } }));
-  return { status: response.status, body: (await response.json()) as { error?: string; readAt?: number; missing?: number; records?: { id: string }[] }, asked: fetchMock.mock.calls.length };
+  return { status: response.status, body: (await response.json()) as { error?: string; readAt?: number; missing?: number; records?: { id: string; unlisted?: true }[] }, asked: fetchMock.mock.calls.length };
 }
 
 const down = async () => new Response("down", { status: 504 });
@@ -67,13 +67,13 @@ const one = async (_url?: unknown, init?: RequestInit) => {
   const edges = String(init.body).includes("transaction-v1") ? [{ cursor: "c", node: { id: NEW, owner: { key: "k" }, tags: [], block: null } }] : [];
   return Response.json({ data: { transactions: { pageInfo: { hasNextPage: false }, edges } } });
 };
-const again = async () => (await (await GET(new Request("http://localhost:3000/api/records?network=testnet", { headers: { host: "localhost:3000" } }))).json()) as { error?: string; missing?: number; records?: { id: string }[] };
+const again = async () => (await (await GET(new Request("http://localhost:3000/api/records?network=testnet", { headers: { host: "localhost:3000" } }))).json()) as { error?: string; missing?: number; records?: { id: string; unlisted?: true }[] };
 const onDisk = () => JSON.parse(readFileSync(join(dir, ".burn402", "records-testnet.json"), "utf8")) as { body: { records: { id: string }[] } };
 
 test("a fresh read that works adds to the old list, and says how many the search left out", async () => {
   const { body } = await get(Date.now() - 7 * HOUR, one as () => Promise<Response>);
   expect(body.error).toBeUndefined();
-  expect(body.records!.map((r) => r.id)).toEqual([NEW, "old"]);
+  expect(body.records!.map((r) => [r.id, r.unlisted])).toEqual([[NEW, undefined], ["old", true]]);
   expect(body.missing).toBe(1);
   expect(onDisk().body.records.map((r) => r.id)).toEqual([NEW, "old"]);
 });
@@ -81,9 +81,17 @@ test("a fresh read that works adds to the old list, and says how many the search
 test("a blank answer does not wipe the old list, in memory or on disk", async () => {
   const { body } = await get(Date.now() - 7 * HOUR, empty);
   expect(body.error).toBeUndefined();
-  expect(body.records).toEqual(OLD);
+  expect(body.records!.map((r) => r.id)).toEqual(["old"]);
   expect(body.missing).toBe(1);
-  expect(onDisk().body.records).toEqual(OLD);
+  expect(onDisk().body.records.map((r) => r.id)).toEqual(["old"]);
+});
+
+test("a kept record that cannot be checked again is no longer called verified", async () => {
+  writeFileSync(join(dir, ".burn402", "records-testnet.json"), JSON.stringify({ at: Date.now() - 7 * HOUR, body: { network: "testnet", records: [{ ...OLD[0], verified: true, steps: [] }] } }));
+  vi.stubGlobal("fetch", empty);
+  const [kept] = (await again()).records as unknown as { verified: boolean; steps: { unreachable?: true }[] }[];
+  expect(kept.verified).toBe(false);
+  expect(kept.steps.map((s) => s.unreachable)).toEqual([true]);
 });
 
 test("a blank answer with no older list is an empty list, not an error", async () => {
@@ -115,7 +123,7 @@ test("a record the search lists again is shown once and not counted as left out"
   vi.stubGlobal("fetch", one);
   const next = await again();
   expect(next.records!.map((r) => r.id)).toEqual([NEW]);
-  expect(next.missing).toBeUndefined();
+  expect(next.missing).toBe(0);
 });
 
 test("a list under a minute old is sent without asking Arweave", async () => {
@@ -169,4 +177,19 @@ test("a purchase record is verified only when its text, its signer and its uploa
   expect(result).toEqual({ 1: true, 2: true, 3: "signed text", 4: "signer", 5: "arweave owner", 6: "signed text", 7: "signed text" });
   const odd = all.find((r) => r.id === id(6))!;
   expect([odd.subject, odd.issuedAt]).toEqual([null, null]);
+
+  // the search then leaves them all out: each is kept and checked again, not shown with its old result
+  const recheck = async () => {
+    const file = join(dir, ".burn402", "records-testnet.json");
+    const kept = JSON.parse(readFileSync(file, "utf8")) as object;
+    writeFileSync(file, JSON.stringify({ ...kept, at: Date.now() - 7 * HOUR }));
+    (globalThis as unknown as { __burn402Records: Map<string, unknown> }).__burn402Records.clear();
+    vi.stubGlobal("fetch", empty);
+    const next = await again();
+    expect(next.missing).toBe(stored.length);
+    return Object.fromEntries((next.records as unknown as typeof all).map((r) => [r.id[0], r.verified || r.steps.find((s) => !s.ok)?.name]));
+  };
+  expect(await recheck()).toEqual(result);
+  everyone.splice(everyone.indexOf(ops), 1); // the log no longer knows this signer
+  expect((await recheck())[2]).toBe("signature");
 });
