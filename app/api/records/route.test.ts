@@ -14,7 +14,7 @@ const HOUR = 60 * 60_000;
 const root = process.cwd();
 let dir: string;
 
-const OLD = [{ id: "old", kind: "transaction" }];
+const OLD = [{ id: "old", kind: "transaction", issuedAt: null, anchoredAt: null }];
 
 /** One request to a server that has just started in an empty folder, with an older list on disk or none. */
 async function get(savedAt: number | null, fetched: () => Promise<Response>) {
@@ -22,7 +22,7 @@ async function get(savedAt: number | null, fetched: () => Promise<Response>) {
   const fetchMock = vi.fn(fetched);
   vi.stubGlobal("fetch", fetchMock);
   const response = await GET(new Request("http://localhost:3000/api/records?network=testnet", { headers: { host: "localhost:3000" } }));
-  return { status: response.status, body: (await response.json()) as { error?: string; readAt?: number; records?: { id: string }[] }, asked: fetchMock.mock.calls.length };
+  return { status: response.status, body: (await response.json()) as { error?: string; readAt?: number; missing?: number; records?: { id: string }[] }, asked: fetchMock.mock.calls.length };
 }
 
 const down = async () => new Response("down", { status: 504 });
@@ -67,22 +67,22 @@ const one = async (_url?: unknown, init?: RequestInit) => {
   const edges = String(init.body).includes("transaction-v1") ? [{ cursor: "c", node: { id: NEW, owner: { key: "k" }, tags: [], block: null } }] : [];
   return Response.json({ data: { transactions: { pageInfo: { hasNextPage: false }, edges } } });
 };
-const again = async () => (await (await GET(new Request("http://localhost:3000/api/records?network=testnet", { headers: { host: "localhost:3000" } }))).json()) as { error?: string; records?: { id: string }[] };
+const again = async () => (await (await GET(new Request("http://localhost:3000/api/records?network=testnet", { headers: { host: "localhost:3000" } }))).json()) as { error?: string; missing?: number; records?: { id: string }[] };
 const onDisk = () => JSON.parse(readFileSync(join(dir, ".burn402", "records-testnet.json"), "utf8")) as { body: { records: { id: string }[] } };
 
-test("a fresh read that works replaces the old list", async () => {
+test("a fresh read that works adds to the old list, and says how many the search left out", async () => {
   const { body } = await get(Date.now() - 7 * HOUR, one as () => Promise<Response>);
   expect(body.error).toBeUndefined();
-  expect(body.records!.map((r) => r.id)).toEqual([NEW]);
-  expect(onDisk().body.records.map((r) => r.id)).toEqual([NEW]);
+  expect(body.records!.map((r) => r.id)).toEqual([NEW, "old"]);
+  expect(body.missing).toBe(1);
+  expect(onDisk().body.records.map((r) => r.id)).toEqual([NEW, "old"]);
 });
 
-test("a blank answer does not wipe the old list, in memory or on disk, and is reported", async () => {
-  const at = Date.now() - 7 * HOUR;
-  const { body } = await get(at, empty);
+test("a blank answer does not wipe the old list, in memory or on disk", async () => {
+  const { body } = await get(Date.now() - 7 * HOUR, empty);
+  expect(body.error).toBeUndefined();
   expect(body.records).toEqual(OLD);
-  expect(body.readAt).toBe(at);
-  expect(body.error).toContain("left out records");
+  expect(body.missing).toBe(1);
   expect(onDisk().body.records).toEqual(OLD);
 });
 
@@ -105,8 +105,17 @@ test("a read that fails behind a recent list is reported to the next visitor, un
   await vi.waitFor(async () => {
     const next = await again();
     expect(next.error).toBeUndefined();
-    expect(next.records!.map((r) => r.id)).toEqual([NEW]);
+    expect(next.records!.map((r) => r.id)).toEqual([NEW, "old"]);
   });
+});
+
+test("a record the search lists again is shown once and not counted as left out", async () => {
+  mkdirSync(join(dir, ".burn402"), { recursive: true });
+  writeFileSync(join(dir, ".burn402", "records-testnet.json"), JSON.stringify({ at: Date.now() - 7 * HOUR, body: { network: "testnet", records: [{ ...OLD[0], id: NEW }] } }));
+  vi.stubGlobal("fetch", one);
+  const next = await again();
+  expect(next.records!.map((r) => r.id)).toEqual([NEW]);
+  expect(next.missing).toBeUndefined();
 });
 
 test("a list under a minute old is sent without asking Arweave", async () => {

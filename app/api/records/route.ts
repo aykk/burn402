@@ -83,14 +83,15 @@ type StoredRecord = {
  * answer per network (and agent) is kept and shared by everyone asking: it is served at once while it is
  * under a minute old, and after that it is still served at once while a fresh read runs behind it. A
  * failed read never replaces a good answer; only the first read, or the first in six hours, makes anyone wait.
- * If a read fails, the last good list is still sent, along with the error and the time it was read. An answer
- * that has lost every record of a kind the last list had counts as failed too: the gateway's search sometimes
- * answers "none" for records that are still stored.
+ * If a read fails, the last good list is still sent, along with the error and the time it was read. Records on
+ * Arweave are never deleted, but the gateway's search sometimes stops listing them (or answers "none"), so a
+ * record the last list had is kept, and `missing` counts those.
  */
 const FRESH_MS = 60_000;
 const KEEP_MS = 6 * 60 * 60_000;
 const MAX_CACHED = 24;
-type Answer = { status: number; body: unknown };
+/** `listed`: the id of every record the search gave, those not shown included. */
+type Answer = { status: number; body: unknown; listed?: string[] };
 /** `failed`: why the latest read failed, until one works. */
 type Cached = { good: { at: number; answer: Answer } | null; failed: string | null; reading: Promise<Answer> | null; asked: number };
 const cache: Map<string, Cached> = ((globalThis as unknown as { __burn402Records?: Map<string, Cached> }).__burn402Records ??= new Map());
@@ -119,12 +120,16 @@ function toDisk(network: Network, at: number, body: unknown): void {
   }
 }
 
-const kindsIn = (answer: Answer) => new Set(((answer.body as { records?: { kind?: string }[] }).records ?? []).map((r) => r.kind));
+const newestFirst = (a: StoredRecord, b: StoredRecord) => (b.issuedAt ?? b.anchoredAt ?? 0) - (a.issuedAt ?? a.anchoredAt ?? 0);
 
-/** Whether every record of some kind in `before` is gone from `after`. Records on Arweave are not deleted, so the search is at fault. */
-function lostAKind(before: Answer, after: Answer): boolean {
-  const kept = kindsIn(after);
-  return [...kindsIn(before)].some((kind) => !kept.has(kind));
+/** A fresh list with the records of the last list that the search left out this time put back; `missing` says how many. */
+function withMissing(before: Answer | undefined, fresh: Answer): Answer {
+  if (fresh.status !== 200 || !before) return fresh;
+  const listed = new Set(fresh.listed);
+  const missing = ((before.body as { records?: StoredRecord[] }).records ?? []).filter((r) => !listed.has(r.id));
+  if (missing.length === 0) return fresh;
+  const { records } = fresh.body as { records: StoredRecord[] };
+  return { ...fresh, body: { ...(fresh.body as object), records: [...records, ...missing].sort(newestFirst), missing: missing.length } };
 }
 
 export async function GET(request: Request) {
@@ -151,8 +156,7 @@ export async function GET(request: Request) {
   if (good && now - good.at < FRESH_MS) return Response.json(good.answer.body);
   held.reading ??= load(network, fqdn)
     .then((read) => {
-      const partial = read.status === 200 && held.good !== null && lostAKind(held.good.answer, read);
-      const answer = partial ? { status: 502, body: { network, fqdn, error: "its search left out records it listed before" } } : read;
+      const answer = withMissing(held.good?.answer, read);
       held.failed = answer.status === 200 ? null : ((answer.body as { error?: string }).error ?? "no reason given");
       if (answer.status === 200) {
         held.good = { at: Date.now(), answer };
@@ -183,7 +187,7 @@ async function keysOrNoAnswer(directory: Awaited<ReturnType<typeof getRuntime>>[
   }
 }
 
-async function load(network: Network, fqdn: string | null): Promise<{ status: number; body: unknown }> {
+async function load(network: Network, fqdn: string | null): Promise<Answer> {
   const search = new TurboGateway({ network });
   const rootKeys = parseRootKeys(readFileSync(join(process.cwd(), "config", "ans", "tl-root-keys.txt"), "utf8"));
 
@@ -341,13 +345,13 @@ async function load(network: Network, fqdn: string | null): Promise<{ status: nu
       }),
     ]);
 
-    checked.sort((a, b) => (b.issuedAt ?? b.anchoredAt ?? 0) - (a.issuedAt ?? a.anchoredAt ?? 0));
+    checked.sort(newestFirst);
     // The Arweave live test (lib/anchor/live.test.ts) writes a throwaway "no violation" verdict for an agent
     // named rogue-<time> on every run. Only those are left out, and only on testnet: a record is never hidden
     // by name alone, so nothing that says an agent broke a rule, no purchase, and nothing on mainnet can be
     // hidden by picking a name.
     const shown = checked.filter((r) => !(network === "testnet" && r.kind === "verdict" && r.outcome.tone === "good" && TEST_FIXTURE.test(r.subject ?? "")));
-    return { status: 200, body: { network, fqdn, gatewayUrl: search.gatewayUrl, query, readAt: Date.now(), records: shown } };
+    return { status: 200, body: { network, fqdn, gatewayUrl: search.gatewayUrl, query, readAt: Date.now(), records: shown }, listed: checked.map((r) => r.id) };
   } catch (error) {
     // this answer is cached and shared by every visitor, so it never names a folder on this computer
     return { status: 502, body: { network, fqdn, error: withoutPaths((error as Error).message) } };

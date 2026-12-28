@@ -32,7 +32,7 @@ type Record = {
   paymentTx?: string | null;
   paymentCluster?: "devnet" | "mainnet" | null;
 };
-type Response = { network: string; fqdn: string | null; gatewayUrl?: string; readAt?: number; records?: Record[]; error?: string };
+type Response = { network: string; fqdn: string | null; gatewayUrl?: string; readAt?: number; records?: Record[]; missing?: number; error?: string };
 
 const TONE: { [K in Outcome["tone"]]: string } = { good: "var(--ok)", bad: "var(--bad)", warn: "var(--muted)" };
 
@@ -424,6 +424,11 @@ export default function RecordsPage() {
       )}
       {data?.records && !loading && (
         <div className="pb-4">
+          {!!data.missing && (
+            <p className="mt-4 max-w-[64ch] text-muted">
+              Arweave&apos;s search left out {data.missing} of these {records.length} records, so {data.missing === 1 ? "it is" : "they are"} shown from an earlier read.
+            </p>
+          )}
           {shown.length === 0 &&
             (records.length === 0 ? (
               <p className="max-w-[64ch] pt-6 text-muted">
