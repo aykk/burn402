@@ -82,8 +82,17 @@ tunnel_forgotten() {
   tail -n 6 "$LOG" 2>/dev/null | grep -q "Tunnel not found"
 }
 
-if tunnel_alive && tunnel_forgotten; then
-  echo "Cloudflare dropped the old tunnel (its address no longer works): opening a new one, with a new address"
+# Now and then Cloudflare connects a tunnel but never publishes its address, so nobody can open it. Cloudflare's own
+# name server is asked: any other would remember an early "no such name" and keep repeating it. No answer at all is
+# not taken as "not published".
+address_missing() {
+  local server
+  server=$(dig +short +time=3 +tries=1 NS trycloudflare.com 2>/dev/null | grep '^[a-z]' | head -1 || true)
+  [ -n "$server" ] && dig +time=3 +tries=1 "@$server" "$1" A 2>/dev/null | grep -q 'status: NXDOMAIN'
+}
+
+if tunnel_alive && { tunnel_forgotten || address_missing "$(cat "$HOSTFILE")"; }; then
+  echo "the old public address no longer works (Cloudflare dropped it or never published it): opening a new one"
   kill "$(cat "$PIDFILE")" 2>/dev/null || true
   [ -s "$WATCHFILE" ] && kill "$(cat "$WATCHFILE")" 2>/dev/null || true
   rm -f "$WATCHFILE"
@@ -96,6 +105,8 @@ if tunnel_alive; then
 else
   rm -f "$HOSTFILE" "$PIDFILE"
   HOST=""
+  UNPUBLISHED=0
+  WARNING=""
   # Cloudflare limits how often a free tunnel can be created (it answers 429). Wait and try again rather than give up.
   for attempt in $(seq 1 20); do
     : > "$LOG"
@@ -109,7 +120,25 @@ else
       kill -0 $TUNNEL 2>/dev/null || break
       sleep 1
     done
-    if [ -n "$HOST" ]; then echo "$TUNNEL" > "$PIDFILE"; echo "$HOST" > "$HOSTFILE"; rm -f "$WATCHFILE"; break; fi
+    if [ -n "$HOST" ]; then
+      echo "$TUNNEL" > "$PIDFILE"; echo "$HOST" > "$HOSTFILE"; rm -f "$WATCHFILE"
+      echo "waiting for Cloudflare to publish the address…"
+      PUBLISHED=0
+      for _ in $(seq 1 10); do sleep 3; address_missing "$HOST" || { PUBLISHED=1; break; }; done
+      [ "$PUBLISHED" = "1" ] && break
+      UNPUBLISHED=$((UNPUBLISHED + 1))
+      # the app is down while this waits: after a second address it starts anyway, and says so below
+      if [ "$UNPUBLISHED" -ge 2 ]; then
+        WARNING="NOT REACHABLE YET: Cloudflare has not published this address. The app works on this computer only. Run npm run public again later."
+        break
+      fi
+      echo "Cloudflare did not publish $HOST: trying another…"
+      kill $TUNNEL 2>/dev/null || true
+      rm -f "$HOSTFILE" "$PIDFILE"
+      HOST=""
+      sleep 5
+      continue
+    fi
     kill $TUNNEL 2>/dev/null || true
     if grep -q "429" "$LOG"; then
       echo "Cloudflare is limiting new tunnels right now (too many were opened recently). Trying again in 90 seconds (attempt $attempt of 20)…"
@@ -123,6 +152,7 @@ fi
 
 echo
 echo "  public site:  https://$HOST"
+[ -z "${WARNING:-}" ] || echo "  $WARNING"
 echo "  your own:     http://127.0.0.1:3000   (real market included)"
 if [ "$PUBLIC_REAL" = "1" ]; then
   echo "  REAL MARKET OPEN TO VISITORS: they rent real machines, paid from their own wallets."

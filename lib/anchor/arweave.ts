@@ -28,12 +28,30 @@ export function ownedBy(item: Pick<ArweaveItem, "ownerKey" | "ownerAddress">, pu
 export interface ArweaveGateway {
   readonly ownerKey: string | null;
   upload(data: Uint8Array, tags: ArweaveTag[]): Promise<{ id: string; ownerKey: string }>;
-  query(tags: ArweaveTag[], first?: number): Promise<ArweaveItem[]>;
+  query(tags: ArweaveTag[]): Promise<ArweaveItem[]>;
   item(id: string): Promise<ArweaveItem | null>;
   fetchData(id: string): Promise<Uint8Array>;
 }
 
 export type Network = "testnet" | "production";
+
+const PAGE = 100;
+/** Far more than this app writes. Past it a search fails rather than leave records out without saying so. */
+const MAX_PAGES = 100;
+/** The gateway gives up on a slow search itself after 20 to 35 seconds; these only end a connection that hangs. */
+const SEARCH_TIMEOUT_MS = 45_000;
+const BODY_TIMEOUT_MS = 45_000;
+
+type SearchPage = { items: ArweaveItem[]; next: string | null };
+
+async function timed(url: string, ms: number, init: RequestInit = {}): Promise<Response> {
+  try {
+    return await fetch(url, { ...init, signal: AbortSignal.timeout(ms) });
+  } catch (error) {
+    if ((error as Error).name === "TimeoutError") throw new Error("The operation timed out");
+    throw error;
+  }
+}
 
 export function ed25519SecretKey(privateJwk: JWK): Buffer {
   if (privateJwk.kty !== "OKP" || privateJwk.crv !== "Ed25519" || !privateJwk.d || !privateJwk.x) {
@@ -64,41 +82,64 @@ export class TurboGateway implements ArweaveGateway {
     return { id: result.id, ownerKey: this.client.owner.toString("base64url") };
   }
 
-  query(tags: ArweaveTag[], first = 100): Promise<ArweaveItem[]> {
-    return this.graphql(
-      "query($tags: [TagFilter!], $first: Int) { transactions(tags: $tags, first: $first, sort: HEIGHT_ASC) { edges { node { id owner { key address } block { timestamp } tags { name value } } } } }",
-      { tags: tags.map((t) => ({ name: t.name, values: [t.value] })), first },
-    );
+  /** Every item with these tags, oldest first. The gateway answers at most 100 at a time, so this reads page after page. */
+  async query(tags: ArweaveTag[]): Promise<ArweaveItem[]> {
+    const filter = tags.map((t) => ({ name: t.name, values: [t.value] }));
+    const items = new Map<string, ArweaveItem>();
+    let after: string | null = null;
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const found: SearchPage = await this.graphql(
+        "query($tags: [TagFilter!], $first: Int, $after: String) { transactions(tags: $tags, first: $first, after: $after, sort: HEIGHT_ASC) { pageInfo { hasNextPage } edges { cursor node { id owner { key address } block { timestamp } tags { name value } } } } }",
+        { tags: filter, first: PAGE, after },
+      );
+      for (const item of found.items) items.set(item.id, item);
+      if (found.next === null) return [...items.values()];
+      if (found.next === after) throw new Error("graphql error: the gateway repeated a page");
+      after = found.next;
+    }
+    throw new Error(`graphql error: more than ${MAX_PAGES * PAGE} records`);
   }
 
   async item(id: string): Promise<ArweaveItem | null> {
-    const [found] = await this.graphql("query($ids: [ID!]) { transactions(ids: $ids) { edges { node { id owner { key address } block { timestamp } tags { name value } } } } }", { ids: [id] });
-    return found ?? null;
+    const { items } = await this.graphql("query($ids: [ID!]) { transactions(ids: $ids) { edges { node { id owner { key address } block { timestamp } tags { name value } } } } }", { ids: [id] });
+    return items[0] ?? null;
   }
 
-  private async graphql(query: string, variables: Record<string, unknown>): Promise<ArweaveItem[]> {
-    const response = await fetch(`${this.gatewayUrl}/graphql`, {
+  private async graphql(query: string, variables: Record<string, unknown>): Promise<SearchPage> {
+    const response = await timed(`${this.gatewayUrl}/graphql`, SEARCH_TIMEOUT_MS, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ query, variables }),
     });
     if (!response.ok) throw new Error(`graphql HTTP ${response.status}`);
     const body = (await response.json()) as {
-      data?: { transactions?: { edges?: { node: { id: string; owner: { key: string; address?: string }; block: { timestamp: number } | null; tags: ArweaveTag[] } }[] } };
+      data?: {
+        transactions?: {
+          pageInfo?: { hasNextPage?: boolean };
+          edges?: { cursor?: string; node: { id: string; owner: { key: string; address?: string }; block: { timestamp: number } | null; tags: ArweaveTag[] } }[];
+        };
+      };
       errors?: unknown;
     };
     if (body.errors) throw new Error(`graphql error: ${JSON.stringify(body.errors).slice(0, 300)}`);
-    return (body.data?.transactions?.edges ?? []).map(({ node }) => ({
-      id: node.id,
-      ownerKey: node.owner.key,
-      ownerAddress: node.owner.address ?? null,
-      tags: node.tags ?? [],
-      blockAt: node.block?.timestamp ?? null,
-    }));
+    const found = body.data?.transactions;
+    // an answer with no list in it is not an answer of "none"
+    if (!Array.isArray(found?.edges)) throw new Error("graphql error: the answer held no list of records");
+    const edges = found.edges;
+    return {
+      items: edges.map(({ node }) => ({
+        id: node.id,
+        ownerKey: node.owner.key,
+        ownerAddress: node.owner.address ?? null,
+        tags: node.tags ?? [],
+        blockAt: node.block?.timestamp ?? null,
+      })),
+      next: found.pageInfo?.hasNextPage === true ? (edges.at(-1)?.cursor ?? null) : null,
+    };
   }
 
   async fetchData(id: string): Promise<Uint8Array> {
-    const response = await fetch(`${this.gatewayUrl}/${encodeURIComponent(id)}`, { redirect: "follow" });
+    const response = await timed(`${this.gatewayUrl}/${encodeURIComponent(id)}`, BODY_TIMEOUT_MS, { redirect: "follow" });
     if (!response.ok) throw new Error(`fetch ${id}: HTTP ${response.status}`);
     return new Uint8Array(await response.arrayBuffer());
   }

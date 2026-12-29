@@ -34,6 +34,9 @@ function fakeFetch(answers: Partial<Record<string, () => Answer>> = {}) {
   return { f, calls };
 }
 
+/** requests in one read of every source */
+const READS = Object.values(PRICE_URLS).flat().length;
+
 const fresh = (): PriceCache => ({ entry: null });
 
 describe("fetchMarketPrices", () => {
@@ -50,7 +53,7 @@ describe("fetchMarketPrices", () => {
     expect(r.sources.every((s) => s.count > 0)).toBe(true);
     expect(r.prices.length).toBe(r.sources.reduce((n, s) => n + s.count, 0));
     expect(new Set(r.prices.map((p) => p.source))).toEqual(new Set(["vultr", "vast", "runpod", "akash"]));
-    expect(calls.map((c) => c.url).sort()).toEqual(Object.values(PRICE_URLS).sort());
+    expect(calls.map((c) => c.url).sort()).toEqual(Object.values(PRICE_URLS).flat().sort());
   });
 
   it("sends only an accept header (and the JSON body to RunPod): no cookies, nothing identifying", async () => {
@@ -76,8 +79,45 @@ describe("fetchMarketPrices", () => {
       expect(c.init?.redirect).toBe("error");
       expect(c.init?.signal).toBeInstanceOf(AbortSignal);
     }
-    const vast = new URL(calls.find((c) => c.url.includes("vast"))!.url);
-    expect(JSON.parse(vast.searchParams.get("q")!)).toEqual({ rentable: { eq: true }, verified: { eq: true }, num_gpus: { eq: 1 }, order: [["dph_total", "asc"]], limit: 40 });
+  });
+
+  it("reads Vast.ai in the same five bands of GPU memory every time, so a large GPU is seen and the size asked for is never sent", async () => {
+    const { f, calls } = fakeFetch();
+    await fetchMarketPrices({ fetch: f, cache: fresh() });
+    const queries = calls.filter((c) => c.url.includes("vast")).map((c) => JSON.parse(new URL(c.url).searchParams.get("q")!));
+    expect(queries.map((q) => q.gpu_ram)).toEqual([{ lt: 20480 }, { gte: 20480, lt: 30720 }, { gte: 30720, lt: 45056 }, { gte: 45056, lt: 79872 }, { gte: 79872 }]);
+    for (const q of queries) expect(q).toEqual({ rentable: { eq: true }, verified: { eq: true }, num_gpus: { eq: 1 }, gpu_ram: q.gpu_ram, order: [["dph_total", "asc"]], limit: 64 });
+  });
+
+  /** Vast.ai answers by the band's lower bound in GB (0 for the first). */
+  const byBand = (answer: (from: number) => Answer) => {
+    const base = fakeFetch().f;
+    return (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (!url.includes("vast")) return base(input, init);
+      const a = answer((JSON.parse(new URL(url).searchParams.get("q")!).gpu_ram.gte ?? 0) / 1024);
+      if (a instanceof Error) throw a;
+      return a as Response;
+    }) as typeof fetch;
+  };
+  const host = (gb: number) => ({ gpu_name: `GPU ${gb}`, gpu_ram: gb * 1024, cpu_ram: 65536, cpu_cores_effective: 16, dph_total: gb / 100 });
+
+  it("puts the bands together; an empty band is not a failure", async () => {
+    const r = await fetchMarketPrices({ fetch: byBand((from) => Response.json({ offers: from === 30 ? [] : [host(from + 2)] })), cache: fresh() });
+    expect(r.prices.filter((p) => p.source === "vast").map((p) => p.vramGb)).toEqual([2, 22, 46, 80]);
+    expect(r.sources[1]).toMatchObject({ source: "vast", ok: true, count: 4, note: null });
+  });
+
+  it("one band that fails or cannot be read fails Vast.ai, so a wrong cheapest is never shown", async () => {
+    for (const [bad, note] of [
+      [() => new Response("busy", { status: 429 }), "answered HTTP 429"],
+      [() => new Error("ECONNREFUSED"), "could not be reached"],
+      [() => Response.json({ offers: "nope" }), "sent something this app could not read"],
+    ] as const) {
+      const r = await fetchMarketPrices({ fetch: byBand((from) => (from === 78 ? bad() : Response.json({ offers: [host(from + 2)] }))), cache: fresh() });
+      expect(r.sources[1]).toMatchObject({ source: "vast", ok: false, count: 0, note });
+      expect(r.prices.some((p) => p.source === "vast")).toBe(false);
+    }
   });
 
   it("a slow, failing, oversized or unreadable source is reported and gives no prices; the rest still count", async () => {
@@ -137,14 +177,14 @@ describe("fetchMarketPrices", () => {
     const { f, calls } = fakeFetch();
     const deps = { fetch: f, cache, now: () => t };
     const [a, b] = await Promise.all([fetchMarketPrices(deps), fetchMarketPrices(deps)]);
-    expect(calls.length).toBe(4);
+    expect(calls.length).toBe(READS);
     expect(b).toBe(a);
     t += 59_999;
     expect(await fetchMarketPrices(deps)).toBe(a);
-    expect(calls.length).toBe(4);
+    expect(calls.length).toBe(READS);
     t += 1;
     await fetchMarketPrices(deps);
-    expect(calls.length).toBe(8);
+    expect(calls.length).toBe(2 * READS);
   });
 
   it("does not keep an answer in which every source failed", async () => {
@@ -152,6 +192,6 @@ describe("fetchMarketPrices", () => {
     const { f, calls } = fakeFetch({ vultr: () => new Error("x"), vast: () => new Error("x"), runpod: () => new Error("x"), akash: () => new Error("x") });
     await fetchMarketPrices({ fetch: f, cache });
     await fetchMarketPrices({ fetch: f, cache });
-    expect(calls.length).toBe(8);
+    expect(calls.length).toBe(2 * READS);
   });
 });

@@ -71,6 +71,16 @@ describe("describePurchase", () => {
     });
   });
 
+  it("a payment whose answer never came does not claim that nothing was delivered", () => {
+    const r = describePurchase({ outcome: "failed", plan: "vc2-1c-1gb", usd: 0.010382, tx: "t1", reason: "MACHINE_UNKNOWN: The seller took one payment of $0.010382 and did not say whether it made a machine." });
+    expect(r).toEqual({
+      headline: "paid $0.010382 for a vc2-1c-1gb server and the seller did not say whether it made one",
+      label: "paid, no answer",
+      tone: "bad",
+      reason: "The seller took one payment of $0.010382 and did not say whether it made a machine.",
+    });
+  });
+
   it("an unconfirmed payment says so", () => {
     const r = describePurchase({ outcome: "failed", plan: "vc2-1c-1gb", usd: 0.010382, tx: null, reason: "PAYMENT_UNCONFIRMED: A payment of $0.010382 was signed and sent." });
     expect(r).toMatchObject({ headline: "sent a payment of $0.010382 for a vc2-1c-1gb server that was never confirmed", label: "payment not confirmed", tone: "bad" });

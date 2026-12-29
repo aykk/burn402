@@ -4,10 +4,11 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { MarketRunView } from "@/lib/market/run";
 import { ActionError, type Post } from "./ActionError";
 import { ApprovalBar } from "./ApprovalBar";
+import { Guard, RunControls } from "./Fallback";
 import { RevokeApproval } from "./RevokeApproval";
 import { MachinePanel, type Send } from "./MachinePanel";
 import { MarketPrices } from "./MarketPrices";
-import { PHASE_HEADING, endState, fallbackLine, panelBody, sentence } from "./market-copy";
+import { PHASE_HEADING, endState, endedUndestroyed, fallbackLine, panelBody, sentence } from "./market-copy";
 import { OffersTable } from "./OffersTable";
 import { MARKET_STAGES, marketStage } from "./stages";
 import { TEXT_BTN } from "./ui";
@@ -83,12 +84,15 @@ const PRICES_PENDING = new Set<MarketRunView["phase"]>(["scanning", "choosing", 
 /** Refusals whose detail only repeats the end sentence above it. */
 const SAID_ALREADY = new Set(["CANCELLED", "STOPPED", "NOTHING_FITS"]);
 
+/** Changes when the run moves on, not on every poll: a part that failed to show is tried again then. */
+export const step = (run: MarketRunView): string => `${run.id}:${run.phase}`;
+
 /** Where focus goes once the control that was pressed has gone: the machine block after Pay, the end heading after Cancel or Destroy. */
 export type FocusNext = "machine" | "heading" | null;
 
 /**
- * The right column: the stage row, what the run is doing, the plans compared, the approval stop, the
- * machine, and how the run ended.
+ * The right column: the stage row, what the run is doing or how it ended, the approval stop, the machine,
+ * then the plans compared and what the same machine costs elsewhere.
  */
 export function MarketPanel({
   run,
@@ -169,21 +173,25 @@ export function MarketPanel({
     setStopError(await post("/api/market/destroy", { run: run.id }));
     setStopping(false);
   };
-  const heading = ended ? ended.title : PHASE_HEADING[run.phase];
+  // a machine its own wallet owns can run out of prepaid time without anything here destroying it
+  const heading = ended ? ended.title : endedUndestroyed(run) ? "Rental over" : PHASE_HEADING[run.phase];
   // Once the money is out, the table is history: the lead line stays and the table opens on request.
   const prices = (
-    <MarketPrices
-      key={run.id}
-      prices={run.prices}
-      loading={run.prices === null && PRICES_PENDING.has(run.phase)}
-      heading="h3"
-      foldable={run.payment !== null}
-    />
+    <Guard key={run.id} what="The price table" resetKey={step(run)} note="The rental isn't affected.">
+      <MarketPrices
+        prices={run.prices}
+        loading={run.prices === null && PRICES_PENDING.has(run.phase)}
+        heading="h3"
+        foldable={run.payment !== null}
+      />
+    </Guard>
   );
 
   return (
     <div className="space-y-6">
-      <StageRow run={run} />
+      <Guard what="The progress row" resetKey={step(run)} note="The rental isn't affected.">
+        <StageRow run={run} />
+      </Guard>
 
       <div>
         <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
@@ -191,7 +199,7 @@ export function MarketPanel({
             {heading}
           </h2>
           {BEFORE_PAYING.has(run.phase) && (
-            <button type="button" className={`text-[12px] leading-4 ${TEXT_BTN}`} disabled={stopping} onClick={() => void stop()}>
+            <button type="button" className={`text-[14px] leading-5 ${TEXT_BTN}`} disabled={stopping} onClick={() => void stop()}>
               {stopping ? "Stopping…" : "Stop"}
             </button>
           )}
@@ -203,7 +211,8 @@ export function MarketPanel({
         {ended && (
           <div className="mt-3 space-y-1">
             <p className={`max-w-[64ch] ${ended.tone === "bad" ? "text-bad" : "text-foreground"}`} title={run.refusal?.code}>
-              {ended.sentence}
+              {/* The heading above is the title, so a sentence that opens with it goes on from there. */}
+              {ended.sentence.startsWith(`${ended.title}. `) ? ended.sentence.slice(ended.title.length + 2) : ended.sentence}
             </p>
             {run.refusal && run.refusal.detail.trim() && !SAID_ALREADY.has(run.refusal.code) && sentence(run.refusal.detail) !== ended.sentence && (
               <p className="max-w-[64ch] text-[12px] leading-4 text-muted [overflow-wrap:anywhere]" title={run.refusal.code}>
@@ -230,26 +239,42 @@ export function MarketPanel({
         </div>
       )}
 
-      <OffersTable run={run} />
-
-      {/* The wider market: between the plan table and the next block, except at the approval stop, where it sits
-          under Pay and Cancel so nothing above the Pay button can grow when the prices land. */}
-      {run.phase !== "approval" && prices}
-
-      {run.phase === "approval" && <ApprovalBar run={run} walletReady={walletReady[run.market]} post={post} onFocusNext={setFocusNext} />}
-
-      {run.phase === "approval" && prices}
+      {/* What the owner must act on comes before the evidence: Pay, the payment on its way, then the machine and
+          Destroy now. The tables under them can grow as prices land without moving any of these buttons. */}
+      {run.phase === "approval" && (
+        <Guard
+          what="The payment"
+          resetKey={step(run)}
+          note="Without the amount on screen there is no Pay button, and nothing is paid unless you press it."
+          controls={<RunControls run={run} send={send} />}
+        >
+          <ApprovalBar run={run} walletReady={walletReady[run.market]} post={post} onFocusNext={setFocusNext} />
+        </Guard>
+      )}
 
       {run.phase === "paying" && !run.payment && run.approval && (
         <p className="border-l-2 border-foreground pl-3 text-foreground tabular-nums">
-          Paying {run.approval.exact} {run.approval.token} over x402 on {run.approval.network}. Your agent signs once and never pays twice for this run.
+          Paying {run.approval.exact} {run.approval.token} over x402 on {run.approval.network}.{" "}
+          {run.selfManaged ? "Your wallet signed once, and that signature can pay only this amount, once." : "Your agent signs once and never pays twice for this run."}
         </p>
       )}
 
-      <MachinePanel run={run} nowMs={nowMs} send={send} headingRef={machineHeadingRef} onFocusNext={setFocusNext} />
+      <Guard what="The machine's details" resetKey={step(run)} controls={<RunControls run={run} send={send} />}>
+        <MachinePanel run={run} nowMs={nowMs} send={send} headingRef={machineHeadingRef} onFocusNext={setFocusNext} />
+      </Guard>
 
       {/* A wallet-funded run that ended without a confirmed payment may have left an approval behind. */}
-      {run.wallet && run.walletApproved && run.spent !== "paid" && (run.phase === "failed" || run.phase === "refused" || run.phase === "released") && <RevokeApproval key={run.id} run={run} />}
+      {run.wallet && run.walletApproved && run.spent !== "paid" && (run.phase === "failed" || run.phase === "refused" || run.phase === "released") && (
+        <Guard key={run.id} what="The button that takes back your wallet's approval" note="Your wallet can also remove it.">
+          <RevokeApproval run={run} />
+        </Guard>
+      )}
+
+      <Guard what="The table of plans" resetKey={step(run)} note="The rental isn't affected.">
+        <OffersTable run={run} />
+      </Guard>
+
+      {prices}
 
       {/* An ended run that still needs the owner keeps Destroy now and its money message in view; the comparison goes under it. */}
       {body === "run+compare" && compare}

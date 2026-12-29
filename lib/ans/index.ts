@@ -1,4 +1,4 @@
-export { AnsError, type AnsErrorCode } from "./errors";
+export { AnsError, isAnsError, logDidNotAnswer, type AnsErrorCode } from "./errors";
 export {
   parseCoseSign1,
   parseRootKeys,

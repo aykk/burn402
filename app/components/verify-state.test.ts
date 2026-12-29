@@ -15,4 +15,8 @@ describe("isUnreachable", () => {
   it("fetch step with extra text is not unreachable", () => {
     expect(isUnreachable({ name: "verdict record", detail: "signature bad; timed out" })).toBe(false);
   });
+  it("a signature step is unreachable only by the route's own mark, whatever its text says", () => {
+    expect(isUnreachable({ name: "signature", detail: "the identity log did not answer", unreachable: true })).toBe(true);
+    expect(isUnreachable({ name: "signature", detail: "the identity log did not answer" })).toBe(false);
+  });
 });

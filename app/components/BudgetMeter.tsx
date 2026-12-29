@@ -84,7 +84,7 @@ function gaugeLabel(j: JobGauge, v: MeterView): string {
   if (j.state === "quoted") return `This rental will use ${v.quotedExact ?? usd4(j.scaleUsd)}`;
   if (j.state === "sent") return `A payment of ${v.paidExact ?? usd4(j.scaleUsd)} was sent and is not confirmed yet`;
   if (j.state === "draining" && j.secondsLeft !== null && v.spanSeconds !== null) return `Time left: ${timeLeft(j.secondsLeft)} of ${hoursText(v.spanSeconds / 3600)}`;
-  if (j.state === "shut") return "The machine is destroyed; no prepaid time is left";
+  if (j.state === "shut") return v.phase === "released" && !v.destroyed ? "The rental is over; no prepaid time is left" : "The machine is destroyed; no prepaid time is left";
   return `Prepaid machine time, ${v.paidExact ?? usd4(j.scaleUsd)}`;
 }
 
@@ -126,20 +126,20 @@ function ReadoutBlock({ r }: { r: Readout }) {
 
 /**
  * The allowance under the job gauge, at its honest proportion: ink for what is left, the job's slice in
- * amber as a hairline (never a whole segment). While quotes are coming in it shows with no slice yet, so
- * the meter is already its job-mode height and does not grow when the first quote lands.
+ * amber as a hairline (never a whole segment). While quotes are coming in one line of the same height stands
+ * in for it (the big gauge already shows the whole budget), so the meter does not grow when the first quote lands.
  */
-function Allowance({ who, leftUsd, budgetUsd, share, note, state = null }: { who: string; leftUsd: number; budgetUsd: number; share: number | null; note: string; state?: JobGauge["state"] | null }) {
+function Allowance({ who, leftUsd, budgetUsd, share, note, state = null }: { who: string; leftUsd: number; budgetUsd: number; share: number; note: string; state?: JobGauge["state"] | null }) {
   const words = allowanceWords(state);
   return (
     <div className="mt-5">
       <div
         role="img"
-        aria-label={`${who} ${words.verb} ${usd4(leftUsd)} of ${usd2(budgetUsd)} ${words.tail}${share !== null ? `; this rental is ${shareText(share)} of it` : ""}`}
+        aria-label={`${who} ${words.verb} ${usd4(leftUsd)} of ${usd2(budgetUsd)} ${words.tail}; this rental is ${shareText(share)} of it`}
         className="flex h-[3px] w-full overflow-hidden rounded-[1px] bg-segment"
       >
         <span className="h-full bg-foreground" style={{ width: `${budgetShare(leftUsd, budgetUsd) * 100}%` }} />
-        {share !== null && <span className="h-full shrink-0 bg-amber" style={{ width: `max(1px, ${share * 100}%)` }} />}
+        <span className="h-full shrink-0 bg-amber" style={{ width: `max(1px, ${share * 100}%)` }} />
       </div>
       <div className="mt-2 flex flex-wrap items-baseline justify-between gap-x-6 text-[12px] leading-4 text-muted tabular-nums">
         <p>
@@ -159,7 +159,7 @@ export function BudgetMeter(props: {
   draftValid?: boolean;
   /** False once this run's payment was dismissed from open purchases. */
   listed?: boolean;
-  job: (MeterJob & Pick<MarketRunView, "id" | "market" | "leftOut">) | null;
+  job: (MeterJob & Pick<MarketRunView, "id" | "market" | "leftOut"> & Partial<Pick<MarketRunView, "selfManaged">>) | null;
   /** ms, the server's clock */
   nowMs: number;
 }) {
@@ -186,7 +186,7 @@ export function BudgetMeter(props: {
     const amount = usd4(v.remainingUsd);
     const payment = props.job?.payment ?? null;
     return (
-      <section aria-label="Budget meter" className="meter-dark rounded-[12px] px-5 py-5 sm:px-8 sm:py-7">
+      <section aria-label="Budget meter" className="meter-dark rounded-[6px] px-5 py-4 sm:px-7 sm:py-5">
         <div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-1">
           <p className="text-[14px] leading-5 font-medium text-foreground">Budget left for {props.agentName?.trim() || "your agent"}</p>
           {/* A run that ended with money out and no machine: the payment, with its transaction when there is one. */}
@@ -212,7 +212,7 @@ export function BudgetMeter(props: {
           {stale ? <p className="text-foreground">Shown for the last valid budget and hourly limit until the form is fixed.</p> : <p>$0</p>}
           <p className={stale ? "opacity-40" : undefined}>{usd2(v.budgetUsd)}</p>
         </div>
-        {v.phase === "searching" && <Allowance who={who} leftUsd={v.remainingUsd} budgetUsd={v.budgetUsd} share={null} note="Waiting for a firm quote" />}
+        {v.phase === "searching" && <p className="mt-5 pt-[11px] text-[12px] leading-4 text-muted">Waiting for a firm quote</p>}
         {ended && <EndLine e={ended} />}
       </section>
     );
@@ -237,7 +237,7 @@ export function BudgetMeter(props: {
   const facts = shut && payment ? prepaidFacts(payment, spanHours, v.ranSeconds) : null;
 
   return (
-    <section aria-label="Budget meter" className="meter-dark rounded-[12px] px-5 py-5 sm:px-8 sm:py-7">
+    <section aria-label="Budget meter" className="meter-dark rounded-[6px] px-5 py-4 sm:px-7 sm:py-5">
       <div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-1">
         <p className="flex items-center gap-2 text-[14px] leading-5 font-medium text-foreground">
           {!shut && <Swatch />}
@@ -286,7 +286,9 @@ export function BudgetMeter(props: {
                   ? `${v.spent === "paid" ? "Paid" : "Sent, not confirmed:"} ${paidText}. The machine may still be running.`
                   : shut
                     ? `Spent ${paidText}`
-                    : "Destroyed when this reaches zero"}
+                    : props.job?.selfManaged
+                      ? "Your prepaid time ends when this reaches zero"
+                      : "Destroyed when this reaches zero"}
           </p>
           <p className="text-muted">{j.state === "quoted" ? `This rental: ${h.amount}` : j.state === "draining" ? hoursText(spanHours) : shut ? "" : paidText}</p>
         </div>

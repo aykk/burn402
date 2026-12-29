@@ -68,6 +68,15 @@ describe("parsePlansFeed", () => {
     expect(skipped).toBe(1);
   });
 
+  it("reads the renamed feed of December 2026: list price from base_hourly, pooled GPUs not rentable", () => {
+    const row = { id: "sgl-std-1c-1gb", provider: "cloud-a", vcpu_count: 1, ram: 1024, our_hourly: 0.009027, base_hourly: 0.006944, locations: ["ewr"], gpu_type: null, gpu_vram_gb: null, in_stock: true };
+    const pooled = { ...row, id: "sgl-cgpu-rtx-3090-24g", provider: "gpu-pool", locations: ["gpu-pool"], gpu_type: "RTX 3090", gpu_vram_gb: 24 };
+    const { offers, skipped } = parsePlansFeed({ plans: [row, pooled] }, "x402layer");
+    expect(skipped).toBe(0);
+    expect(offers[0]).toMatchObject({ kind: "cpu", listHourlyUsd: 0.006944, rentable: true });
+    expect(offers[1]).toMatchObject({ kind: "gpu", vramGb: 24, rentable: false });
+  });
+
   it("a runpod row with locations null is a runpod region", () => {
     const rp = structuredClone(plans.plans.find((p: { provider: string }) => p.provider === "runpod"));
     rp.locations = null;

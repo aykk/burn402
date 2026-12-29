@@ -43,14 +43,19 @@ export function shortAddress(a: string): string {
 /** A Solana transaction signature: base58, about 64 to 90 characters. */
 const SIGNATURE_RE = /^[1-9A-HJ-NP-Za-km-z]{64,90}$/;
 
-/** A Solscan link only for a tx id of the expected shape; anything else gets no link (null). */
+/** A payment made on Base: an Ethereum-type transaction id. */
+const BASE_TX_RE = /^0x[0-9a-fA-F]{64}$/;
+
+/** A link to the payment only for a tx id of an expected shape (Solscan for Solana, Basescan for Base); anything else gets no link (null). */
 export function solscanUrl(tx: string | null | undefined, market: MarketId): string | null {
   return solscanUrlForCluster(tx, market === "test" ? "devnet" : "mainnet");
 }
 
 /** The same link by cluster, for stored records; no link when the cluster is not known. */
 export function solscanUrlForCluster(tx: string | null | undefined, cluster: "devnet" | "mainnet" | null | undefined): string | null {
-  if (!tx || !SIGNATURE_RE.test(tx) || !cluster) return null;
+  if (!tx || !cluster) return null;
+  if (BASE_TX_RE.test(tx)) return `https://${cluster === "devnet" ? "sepolia." : ""}basescan.org/tx/${tx}`;
+  if (!SIGNATURE_RE.test(tx)) return null;
   return `https://solscan.io/tx/${tx}${cluster === "devnet" ? "?cluster=devnet" : ""}`;
 }
 
@@ -62,6 +67,12 @@ export function approvalSentence(a: NonNullable<MarketRunView["approval"]>): str
 }
 
 /** Where the money goes, under the approval sentence: the token, the network and the seller's wallet. */
+/**
+ * A rental that is over without anything here having destroyed the machine: a machine its own wallet owns
+ * ran out of prepaid time, or the seller stopped listing it. (The agent's own machines always end destroyed.)
+ */
+export const endedUndestroyed = (run: Pick<MarketRunView, "phase" | "machine">): boolean => run.phase === "released" && (run.machine?.status === "expired" || run.machine?.status === "gone");
+
 export function approvalDetail(a: NonNullable<MarketRunView["approval"]>): string {
   return `Paid in ${a.token} on ${a.network}, to the seller's wallet ${shortAddress(a.payTo)}.`;
 }
@@ -82,15 +93,20 @@ export function surchargeLine(s: NonNullable<MarketRunView["approval"]>["surchar
   return `Includes the seller's ${s.pct}% surcharge for rentals under ${hoursText(s.underHours)}.`;
 }
 
-const NETWORK: Record<MarketId, string> = { test: "Solana devnet", real: "Solana mainnet" };
+const NETWORK: Record<MarketId, { solana: string; base: string }> = {
+  test: { solana: "Solana devnet", base: "Base Sepolia" },
+  real: { solana: "Solana mainnet", base: "Base" },
+};
 
-type PaymentFacts = Pick<NonNullable<MarketRunView["payment"]>, "atomic" | "status">;
+type PaymentFacts = Pick<NonNullable<MarketRunView["payment"]>, "atomic" | "status"> & { payer?: string };
 
 /** The payment as the meter states it: settled only once confirmed, always the exact amount. */
 export function paymentLine(p: PaymentFacts, market: MarketId, opts: { amount?: boolean } = {}): string {
   // Without the amount when the meter's big figure already is that amount.
   const amount = opts.amount === false ? "" : ` ${usdExact(p.atomic)}`;
-  return p.status === "confirmed" ? `Paid${amount} over x402, confirmed on ${NETWORK[market]}.` : `Sent${amount} over x402 on ${NETWORK[market]}, not confirmed yet.`;
+  // an Ethereum address pays on Base, a Solana one on Solana
+  const network = NETWORK[market][p.payer?.startsWith("0x") ? "base" : "solana"];
+  return p.status === "confirmed" ? `Paid${amount} over x402, confirmed on ${network}.` : `Sent${amount} over x402 on ${network}, not confirmed yet.`;
 }
 
 /**
@@ -235,7 +251,7 @@ const REFUSALS: Record<string, { title: string; sentence: string }> = {
 
 export type EndState = { title: string; sentence: string; next: string | null; tone: "ink" | "bad" };
 
-type EndRun = Pick<MarketRunView, "phase" | "refusal" | "error" | "leftOut" | "need" | "payment" | "machine" | "spent">;
+type EndRun = Pick<MarketRunView, "phase" | "refusal" | "error" | "leftOut" | "need" | "payment" | "machine" | "spent"> & Partial<Pick<MarketRunView, "findable">>;
 
 /**
  * What happened to the money once a payment was signed, said only when `spent` is not "nothing": the
@@ -251,6 +267,7 @@ function moneyNext(run: EndRun, said: string, listed: boolean): string | null {
     parts.push(run.spent === "paid" ? `${sentence(`${what} was paid`)}` : amount ? `A payment of ${amount} was sent and is not confirmed.` : "A payment was sent and is not confirmed.");
   }
   if (run.machine && run.machine.status !== "destroyed") parts.push("The machine may still be running. Use Destroy now below.");
+  else if (run.findable) parts.push("The seller may still have made your machine. Use Look for my machine below, before you start another run.");
   else if (!run.machine) parts.push(listed ? "It stays listed under open purchases until you dismiss it." : "It is no longer listed under open purchases.");
   return parts.join(" ");
 }
@@ -297,6 +314,22 @@ export function endState(run: EndRun, opts: { listed?: boolean } = {}): EndState
 export function listJoin(items: string[], word: "and" | "or" = "and"): string {
   if (items.length <= 1) return items.join("");
   return `${items.slice(0, -1).join(", ")} ${word} ${items[items.length - 1]}`;
+}
+
+/** Sellers send provider names as lower-case ids. These are the ones whose name is not just the id with a capital. */
+const PROVIDER_NAMES: Record<string, string> = { digitalocean: "DigitalOcean", runpod: "RunPod", vast: "Vast.ai", "gpu-pool": "GPU pool" };
+
+/** A provider id as its name: "vultr" is "Vultr", "cloud-a" is "Cloud A". An id with capitals already is left as it came. */
+export function providerName(id: string): string {
+  // The seller picks this text. Own names only: "__proto__" would otherwise find an object, which React cannot show.
+  const key = id.toLowerCase();
+  if (Object.hasOwn(PROVIDER_NAMES, key)) return PROVIDER_NAMES[key];
+  if (id !== id.toLowerCase()) return id;
+  return id
+    .split(/[-_ ]+/)
+    .filter(Boolean)
+    .map((w, i) => (i === 0 || w.length === 1 ? w[0].toUpperCase() + w.slice(1) : w))
+    .join(" ");
 }
 
 /** Providers by their short names in running text; the table uses the full source label. */

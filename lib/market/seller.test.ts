@@ -133,6 +133,31 @@ describe("quote", () => {
     expect(body.prepaid_hours).toBe(2);
   });
 
+  it("orders Ubuntu 24.04 under the seller's new provider names", async () => {
+    for (const [provider, os] of [["cloud-a", 2284], ["cloud-b", "ubuntu-24-04-x64"]] as const) {
+      const { fetch, calls } = fakeFetch([required402()]);
+      await new SellerClient(config, { fetch }).quote(candidate(provider, "p"), "ewr", opts);
+      expect(calls).toHaveLength(1);
+      expect(JSON.parse(calls[0].body).os_id).toBe(os);
+    }
+  });
+
+  it("looks up a provider name it does not know in the seller's own list of systems", async () => {
+    const os = [
+      { id: 1, name: "Ubuntu 24.04 LTS x64", provider: "cloud-a" },
+      { id: 7, name: "Ubuntu 22.04 LTS x64", provider: "cloud-z" },
+      { id: 9, name: "Ubuntu 24.04 LTS x64", provider: "cloud-z" },
+    ];
+    const { fetch, calls } = fakeFetch([json(200, { os }), required402()]);
+    await new SellerClient(config, { fetch }).quote(candidate("cloud-z", "p"), "ewr", opts);
+    expect(calls[0]).toMatchObject({ url: "https://seller.example/compute/os", method: "GET" });
+    expect(JSON.parse(calls[1].body).os_id).toBe(9);
+
+    const down = fakeFetch([json(500, {}), required402()]);
+    await new SellerClient(config, { fetch: down.fetch }).quote(candidate("cloud-z", "p"), "ewr", opts);
+    expect("os_id" in JSON.parse(down.calls[1].body)).toBe(false);
+  });
+
   const code = async (step: Step) => {
     const { fetch } = fakeFetch([step]);
     try {
@@ -298,6 +323,18 @@ describe("provision", () => {
     const q = await quoteWith();
     const { fetch } = fakeFetch([required402(), required402()]);
     expect(await new SellerClient(config, { fetch }).provision(q, okPay())).toMatchObject({ kind: "not_charged", code: "PAYMENT_REJECTED" });
+  });
+
+  it("a refusal after an unanswered try is unknown: that first try may be the one that paid", async () => {
+    const q = await quoteWith();
+    for (const refusal of [required402(), json(409, { quote_usd: 0.2 })]) {
+      const { fetch } = fakeFetch([required402(), json(504, { error: "gateway timeout" }), refusal]);
+      const pay = okPay();
+      const out = await new SellerClient(config, { fetch, sleep: async () => {} }).provision(q, pay);
+      expect(out.kind).toBe("unknown");
+      expect((out as { detail: string }).detail).toMatch(/earlier try of the same payment got no clear answer/);
+      expect(pay).toHaveBeenCalledTimes(1);
+    }
   });
 
   it("409 with quote_usd on the paid request is PRICE_CAP", async () => {

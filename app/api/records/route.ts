@@ -1,15 +1,16 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { parseRootKeys } from "@/lib/ans";
-import { APP_NAME, CONVERSATION_SCHEMA, SCHEMA, TRANSACTION_SCHEMA, TRANSACTION_TYP, TurboGateway, type Network } from "@/lib/anchor";
+import { isAnsError, logDidNotAnswer, parseRootKeys } from "@/lib/ans";
+import { APP_NAME, CONVERSATION_SCHEMA, recordReader, SCHEMA, TRANSACTION_SCHEMA, TRANSACTION_TYP, TurboGateway, type ArweaveItem, type Network } from "@/lib/anchor";
 import { getRuntime } from "@/lib/demo/session";
 import { withoutPaths } from "@/lib/demo/snapshot";
 import { accessVerdict, headersOf } from "@/lib/market/access";
 import { isOwner } from "@/lib/market/session";
 import { clusterOf } from "@/lib/market/record";
+import { secondsOrNull, textOrNull } from "@/app/components/record-fields";
 import { recordWords } from "@/app/components/record-words";
 import { fromCompact, verifyJws } from "@/lib/mandate";
-import { DEFAULT_BROKER, verifyAnchoredConversation, verifyAnchoredVerdict } from "@/lib/verify";
+import { DEFAULT_BROKER, transactionProblem, verifyAnchoredConversation, verifyAnchoredVerdict } from "@/lib/verify";
 
 export const dynamic = "force-dynamic";
 
@@ -18,7 +19,8 @@ const EXPLORER: { [K in Network]: (id: string) => string | null } = {
   testnet: () => null,
 };
 
-type Step = { name: string; ok: boolean; detail: string };
+/** `unreachable`: the check could not run because the identity log gave no answer. Set here only, never from a record's text. */
+type Step = { name: string; ok: boolean; detail: string; unreachable?: true };
 
 const BREACH_ENGLISH: { [mode: string]: string } = {
   SIGNATURE_INVALID: "used a budget it had not been given",
@@ -74,19 +76,27 @@ type StoredRecord = {
   paymentTx?: string | null;
   /** The Solana cluster of `paymentTx`, when the record says (market purchases); null for older records. */
   paymentCluster?: "devnet" | "mainnet" | null;
+  /** The latest search left this record out; it is here because an earlier one listed it. */
+  unlisted?: true;
 };
 
 /**
  * Reading and re-checking every record is slow, and Arweave's gateway is sometimes slower or down. So one
  * answer per network (and agent) is kept and shared by everyone asking: it is served at once while it is
  * under a minute old, and after that it is still served at once while a fresh read runs behind it. A
- * failed read never replaces a good answer; only the very first read makes anyone wait.
+ * failed read never replaces a good answer; only the first read, or the first in six hours, makes anyone wait.
+ * If a read fails, the last good list is still sent, along with the error and the time it was read. Records on
+ * Arweave are never deleted, but the gateway's search sometimes stops listing them (or answers "none"), so a
+ * record the last list had is kept, checked again like the others, marked `unlisted`, and counted in `missing`.
  */
 const FRESH_MS = 60_000;
 const KEEP_MS = 6 * 60 * 60_000;
 const MAX_CACHED = 24;
-type Answer = { status: number; body: unknown };
-type Cached = { good: { at: number; answer: Answer } | null; reading: Promise<Answer> | null; asked: number };
+type Items = { [K in StoredRecord["kind"]]: ArweaveItem[] };
+/** `items`: what the search gave for every record, those not shown included, so each can be checked again if it is left out later. */
+type Answer = { status: number; body: unknown; items?: Items };
+/** `failed`: why the latest read failed, until one works. */
+type Cached = { good: { at: number; answer: Answer } | null; failed: string | null; reading: Promise<Answer> | null; asked: number };
 const cache: Map<string, Cached> = ((globalThis as unknown as { __burn402Records?: Map<string, Cached> }).__burn402Records ??= new Map());
 const FQDN_RE = /^[a-z0-9:/._-]{1,120}$/i;
 const TEST_FIXTURE = /^ans:\/\/v[\d.]+\.rogue-\d+\./;
@@ -96,22 +106,38 @@ const diskFile = (network: Network) => join(process.cwd(), ".burn402", `records-
 
 function fromDisk(network: Network): { at: number; answer: Answer } | null {
   try {
-    const saved = JSON.parse(readFileSync(diskFile(network), "utf8")) as { at?: unknown; body?: unknown };
+    const saved = JSON.parse(readFileSync(diskFile(network), "utf8")) as { at?: unknown; body?: unknown; items?: Items };
     if (typeof saved.at !== "number" || typeof saved.body !== "object" || saved.body === null) return null;
-    return { at: saved.at, answer: { status: 200, body: saved.body } };
+    return { at: saved.at, answer: { status: 200, body: saved.body, items: saved.items } };
   } catch {
     return null;
   }
 }
 
-function toDisk(network: Network, at: number, body: unknown): void {
+function toDisk(network: Network, at: number, { body, items }: Answer): void {
   try {
     mkdirSync(join(process.cwd(), ".burn402"), { recursive: true });
-    writeFileSync(diskFile(network), JSON.stringify({ at, body }));
+    writeFileSync(diskFile(network), JSON.stringify({ at, body, items }));
   } catch {
     // the list is still served from memory
   }
 }
+
+const newestFirst = (a: StoredRecord, b: StoredRecord) => (b.issuedAt ?? b.anchoredAt ?? 0) - (a.issuedAt ?? a.anchoredAt ?? 0);
+
+/** The items the search gave now, then those of the last list that it left out. */
+function withLeftOut(now: ArweaveItem[], before: ArweaveItem[] | undefined): ArweaveItem[] {
+  const listed = new Set(now.map((item) => item.id));
+  return [...now, ...(before ?? []).filter((item) => !listed.has(item.id))];
+}
+
+/** A record kept from a list saved before its items were saved too: it cannot be checked again, so it is not called verified. */
+const uncheckable = (r: StoredRecord): StoredRecord => ({
+  ...r,
+  verified: false,
+  unlisted: true,
+  steps: [{ name: "arweave item", ok: false, detail: "Arweave's search no longer lists this record, so it could not be checked again", unreachable: true }],
+});
 
 export async function GET(request: Request) {
   const url = new URL(request.url);
@@ -128,18 +154,19 @@ export async function GET(request: Request) {
   if (!entry) {
     for (const [k, c] of cache) if (now - c.asked > KEEP_MS) cache.delete(k);
     if (cache.size >= MAX_CACHED) cache.delete(cache.keys().next().value!);
-    entry = { good: fqdn === null ? fromDisk(network) : null, reading: null, asked: now };
+    entry = { good: fqdn === null ? fromDisk(network) : null, failed: null, reading: null, asked: now };
     cache.set(key, entry);
   }
   entry.asked = now;
   const held = entry;
   const good = held.good && now - held.good.at < KEEP_MS ? held.good : null;
   if (good && now - good.at < FRESH_MS) return Response.json(good.answer.body);
-  held.reading ??= load(network, fqdn)
+  held.reading ??= load(network, fqdn, held.good?.answer)
     .then((answer) => {
+      held.failed = answer.status === 200 ? null : ((answer.body as { error?: string }).error ?? "no reason given");
       if (answer.status === 200) {
         held.good = { at: Date.now(), answer };
-        if (fqdn === null) toDisk(network, held.good.at, answer.body);
+        if (fqdn === null) toDisk(network, held.good.at, answer);
       }
       return answer;
     })
@@ -147,26 +174,47 @@ export async function GET(request: Request) {
       held.reading = null;
     });
   // an older good answer is shown now; the read above replaces it for the next visitor
-  if (good) return Response.json(good.answer.body);
+  const saved = (from: Answer) => Response.json(held.failed === null ? from.body : { ...(from.body as object), error: held.failed });
+  if (good) return saved(good.answer);
   // A failed read is answered with 200 and an `error` field, which the page shows as "couldn't read". A 502
   // or 504 here would be replaced by the tunnel's own error page, and the page would get HTML it cannot read.
-  const { body } = await held.reading;
+  const { status, body } = await held.reading;
+  if (status !== 200 && held.good) return saved(held.good.answer);
   return Response.json(body);
 }
 
-async function load(network: Network, fqdn: string | null): Promise<{ status: number; body: unknown }> {
-  const gateway = new TurboGateway({ network });
+/** The signer's keys, as `resolveKeys` gives them, except that a log that gave no answer is an error and not "no such key". */
+async function keysOrNoAnswer(directory: Awaited<ReturnType<typeof getRuntime>>["directory"], iss: string) {
+  try {
+    return (await directory.resolve(iss)).keys;
+  } catch (error) {
+    if (isAnsError(error) && !logDidNotAnswer(error)) return [];
+    throw error;
+  }
+}
+
+async function load(network: Network, fqdn: string | null, before: Answer | undefined): Promise<Answer> {
+  const search = new TurboGateway({ network });
   const rootKeys = parseRootKeys(readFileSync(join(process.cwd(), "config", "ans", "tl-root-keys.txt"), "utf8"));
 
   const subjectTag = fqdn ? [{ name: "Subject-FQDN", value: fqdn }] : [];
   const query = [{ name: "App-Name", value: APP_NAME }];
 
   try {
-    const [verdicts, transactions, conversations] = await Promise.all([
-      gateway.query([...query, { name: "Schema", value: SCHEMA }, ...subjectTag]),
-      gateway.query([...query, { name: "Schema", value: TRANSACTION_SCHEMA }, ...subjectTag]),
-      gateway.query([...query, { name: "Schema", value: CONVERSATION_SCHEMA }, ...subjectTag]),
+    const [verdictsNow, transactionsNow, conversationsNow] = await Promise.all([
+      search.query([...query, { name: "Schema", value: SCHEMA }, ...subjectTag]),
+      search.query([...query, { name: "Schema", value: TRANSACTION_SCHEMA }, ...subjectTag]),
+      search.query([...query, { name: "Schema", value: CONVERSATION_SCHEMA }, ...subjectTag]),
     ]);
+
+    const listed = new Set([...verdictsNow, ...transactionsNow, ...conversationsNow].map((item) => item.id));
+    const verdicts = withLeftOut(verdictsNow, before?.items?.verdict);
+    const transactions = withLeftOut(transactionsNow, before?.items?.transaction);
+    const conversations = withLeftOut(conversationsNow, before?.items?.conversation);
+    const known = new Set([...verdicts, ...transactions, ...conversations].map((item) => item.id));
+    const uncheckables = ((before?.body as { records?: StoredRecord[] } | undefined)?.records ?? []).filter((r) => !known.has(r.id)).map(uncheckable);
+
+    const gateway = recordReader(search, join(process.cwd(), ".burn402", "arweave"), [...verdicts, ...transactions, ...conversations]);
 
     const tagOf = (tags: { name: string; value: string }[], name: string) => tags.find((t) => t.name === name)?.value ?? null;
     const seconds = (value: string | null) => {
@@ -174,15 +222,43 @@ async function load(network: Network, fqdn: string | null): Promise<{ status: nu
       return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
     };
 
+    /** Anyone can write a record, so each is read alone: a malformed one is listed as failed and never stops the others. */
+    const each = (items: ArweaveItem[], kind: StoredRecord["kind"], schema: string, read: (item: ArweaveItem) => Promise<StoredRecord>) =>
+      items.map(async (item): Promise<StoredRecord> => {
+        const anchoredAt = secondsOrNull(item.blockAt);
+        const unlisted = listed.has(item.id) ? {} : { unlisted: true as const };
+        try {
+          const r = await read(item);
+          return { ...r, ...unlisted, issuedAt: secondsOrNull(r.issuedAt), anchoredAt, subject: textOrNull(r.subject), reason: textOrNull(r.reason) };
+        } catch (error) {
+          return {
+            ...unlisted,
+            id: item.id,
+            schema,
+            kind,
+            headline: "this record could not be read",
+            rawUrl: `${search.gatewayUrl}/${item.id}`,
+            explorerUrl: EXPLORER[network](item.id),
+            issuedAt: null,
+            anchoredAt,
+            subject: null,
+            reason: null,
+            outcome: { label: "could not be read", tone: "bad" },
+            verified: false,
+            steps: [{ name: "record", ok: false, detail: withoutPaths((error as Error).message) }],
+          };
+        }
+      });
+
     const checked: StoredRecord[] = await Promise.all([
-      ...verdicts.map(async (item): Promise<StoredRecord> => {
+      ...each(verdicts, "verdict", SCHEMA, async (item) => {
         const report = await verifyAnchoredVerdict({ gateway, txid: item.id, tlRootKeys: rootKeys, trustedBrokers: [DEFAULT_BROKER] });
         return {
           id: item.id,
           schema: SCHEMA,
           kind: "verdict",
           headline: plainBreach(report.verdict?.verdict, report.verdict?.failure_mode),
-          rawUrl: `${gateway.gatewayUrl}/${item.id}`,
+          rawUrl: `${search.gatewayUrl}/${item.id}`,
           explorerUrl: EXPLORER[network](item.id),
           issuedAt: report.verdict?.issued_at ?? seconds(tagOf(item.tags, "Issued-At")),
           anchoredAt: item.blockAt,
@@ -193,7 +269,7 @@ async function load(network: Network, fqdn: string | null): Promise<{ status: nu
           steps: report.steps,
         };
       }),
-      ...transactions.map(async (item): Promise<StoredRecord> => {
+      ...each(transactions, "transaction", TRANSACTION_SCHEMA, async (item) => {
         const steps: Step[] = [];
         let issuedAt = seconds(tagOf(item.tags, "Issued-At"));
         let subject = tagOf(item.tags, "Subject-FQDN");
@@ -205,12 +281,15 @@ async function load(network: Network, fqdn: string | null): Promise<{ status: nu
         let paymentTx: string | null = null;
         let paymentCluster: "devnet" | "mainnet" | null = null;
         let verified = false;
+        // A record that could not be downloaded was not checked; only a failure after that is the record's own.
+        let step = "arweave item";
         try {
           const body = JSON.parse(new TextDecoder().decode(await gateway.fetchData(item.id))) as {
             transaction?: { at?: number; subject?: string; plan?: string; outcome?: string; usd?: number | null; reason?: string | null; tx?: string | null; cluster?: string };
             jws?: string;
           };
           steps.push({ name: "arweave item", ok: true, detail: `uploaded by ${item.ownerKey}` });
+          step = "signature";
           if (body.transaction) {
             issuedAt = body.transaction.at ? Math.floor(body.transaction.at) : issuedAt;
             subject = body.transaction.subject ?? subject;
@@ -226,19 +305,27 @@ async function load(network: Network, fqdn: string | null): Promise<{ status: nu
           steps.push({ name: "transaction record", ok: Boolean(body.jws), detail: body.jws ? "signed record attached" : "no signature attached" });
           if (body.jws) {
             const rt = await getRuntime();
-            const checkedJws = await verifyJws(fromCompact(body.jws), (iss) => rt.directory.resolveKeys(iss), TRANSACTION_TYP);
-            verified = true;
+            const checkedJws = await verifyJws(fromCompact(body.jws), (iss) => keysOrNoAnswer(rt.directory, iss), TRANSACTION_TYP);
             steps.push({ name: "signature", ok: true, detail: `signed by ${checkedJws.iss}, key sealed in the ANS transparency log` });
+            const { broker, ops } = rt.actors;
+            const uploaderKeys = (await keysOrNoAnswer(rt.directory, broker.name)).map((k) => k.x);
+            const problem = transactionProblem({ shown: body.transaction, signed: checkedJws, item, signers: [broker.name, ops.name], uploaderKeys });
+            if (problem) steps.push({ ...problem, ok: false });
+            else {
+              steps.push({ name: "arweave owner", ok: true, detail: "uploaded by this app's wallet, and the text shown is the text that was signed" });
+              verified = true;
+            }
           }
         } catch (error) {
-          steps.push({ name: "signature", ok: false, detail: withoutPaths((error as Error).message) });
+          if (logDidNotAnswer(error)) steps.push({ name: step, ok: false, detail: "the identity log did not answer, so the signer could not be looked up", unreachable: true });
+          else steps.push({ name: step, ok: false, detail: withoutPaths((error as Error).message) });
         }
         return {
           id: item.id,
           schema: TRANSACTION_SCHEMA,
           kind: "transaction",
           headline,
-          rawUrl: `${gateway.gatewayUrl}/${item.id}`,
+          rawUrl: `${search.gatewayUrl}/${item.id}`,
           explorerUrl: EXPLORER[network](item.id),
           issuedAt,
           anchoredAt: item.blockAt,
@@ -251,7 +338,7 @@ async function load(network: Network, fqdn: string | null): Promise<{ status: nu
           paymentCluster,
         };
       }),
-      ...conversations.map(async (item): Promise<StoredRecord> => {
+      ...each(conversations, "conversation", CONVERSATION_SCHEMA, async (item) => {
         const report = await verifyAnchoredConversation({ gateway, txid: item.id, tlRootKeys: rootKeys });
         const withheld = report.turns.filter((t) => t.state === "withheld").length;
         const messages = report.record?.messages.length ?? Number(tagOf(item.tags, "Message-Count") ?? 0);
@@ -260,7 +347,7 @@ async function load(network: Network, fqdn: string | null): Promise<{ status: nu
           schema: CONVERSATION_SCHEMA,
           kind: "conversation",
           headline: plainConversation(report.record?.agreedPlan ?? tagOf(item.tags, "Plan"), messages, withheld),
-          rawUrl: `${gateway.gatewayUrl}/${item.id}`,
+          rawUrl: `${search.gatewayUrl}/${item.id}`,
           explorerUrl: EXPLORER[network](item.id),
           issuedAt: report.record?.at ? Math.floor(report.record.at) : seconds(tagOf(item.tags, "Issued-At")),
           anchoredAt: item.blockAt,
@@ -273,13 +360,19 @@ async function load(network: Network, fqdn: string | null): Promise<{ status: nu
       }),
     ]);
 
-    checked.sort((a, b) => (b.issuedAt ?? b.anchoredAt ?? 0) - (a.issuedAt ?? a.anchoredAt ?? 0));
+    checked.push(...uncheckables);
+    checked.sort(newestFirst);
     // The Arweave live test (lib/anchor/live.test.ts) writes a throwaway "no violation" verdict for an agent
     // named rogue-<time> on every run. Only those are left out, and only on testnet: a record is never hidden
     // by name alone, so nothing that says an agent broke a rule, no purchase, and nothing on mainnet can be
     // hidden by picking a name.
     const shown = checked.filter((r) => !(network === "testnet" && r.kind === "verdict" && r.outcome.tone === "good" && TEST_FIXTURE.test(r.subject ?? "")));
-    return { status: 200, body: { network, fqdn, gatewayUrl: gateway.gatewayUrl, query, readAt: Date.now(), records: shown } };
+    const missing = shown.filter((r) => r.unlisted).length;
+    return {
+      status: 200,
+      body: { network, fqdn, gatewayUrl: search.gatewayUrl, query, readAt: Date.now(), records: shown, missing },
+      items: { verdict: verdicts, transaction: transactions, conversation: conversations },
+    };
   } catch (error) {
     // this answer is cached and shared by every visitor, so it never names a folder on this computer
     return { status: 502, body: { network, fqdn, error: withoutPaths((error as Error).message) } };

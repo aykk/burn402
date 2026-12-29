@@ -5,7 +5,7 @@ import { OWNER_HEADER, ownerToken } from "./access";
 import { authHeaders } from "./auth";
 import { parsePlansFeed } from "./catalog";
 import type { Candidate } from "./choose";
-import { atomicToUsd, type Accepts } from "./guard";
+import { atomicToUsd, type Accepts, type Chain } from "./guard";
 import { sellerReason, usdPlain } from "./money";
 import { readPaymentRequired, type PaymentRequired } from "./pay";
 import { readTextCapped, TooLargeError } from "./read";
@@ -30,6 +30,8 @@ export type Quote = {
   atomic: string;
   accepts: Accepts;
   body: string;
+  /** the seller's full payment terms for this quote, cut down to the one offer the run would pay */
+  required?: PaymentRequired;
 };
 
 export type QuoteErrorCode = "OUT_OF_STOCK" | "PRICE_CAP" | "NO_402" | "SELLER_ERROR" | "UNREACHABLE";
@@ -78,10 +80,28 @@ const said = (text: string) => {
 };
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/[.\s]+$/, "");
 
-function osIdFor(provider: string): number | string | undefined {
-  if (provider === "vultr") return 2284;
-  if (provider === "digitalocean") return "ubuntu-24-04-x64";
-  return undefined;
+type OsId = number | string;
+
+/**
+ * Ubuntu 24.04 per provider name; null = the provider takes no system choice (GPU pools). The seller renamed
+ * its providers in December 2026 (vultr → cloud-a, digitalocean → cloud-b, runpod → gpu-pool) and refuses a server
+ * order without a system, so a name that is not here is looked up in the seller's own list.
+ */
+const OS_IDS = new Map<string, OsId | null>([
+  ["vultr", 2284],
+  ["cloud-a", 2284],
+  ["digitalocean", "ubuntu-24-04-x64"],
+  ["cloud-b", "ubuntu-24-04-x64"],
+  ["runpod", null],
+  ["gpu-pool", null],
+]);
+
+/** Ubuntu 24.04 for this provider in the seller's list of systems, or null when it lists none. */
+function ubuntuFrom(raw: unknown, provider: string): OsId | null {
+  const rows = isObj(raw) && Array.isArray(raw.os) ? raw.os : [];
+  const row = rows.find((o) => isObj(o) && o.provider === provider && typeof o.name === "string" && /^ubuntu 24\.04\b/i.test(o.name));
+  const id = isObj(row) ? row.id : null;
+  return typeof id === "number" || (typeof id === "string" && id !== "") ? id : null;
 }
 
 function toInstance(raw: unknown): Instance | null {
@@ -102,13 +122,14 @@ function toInstance(raw: unknown): Instance | null {
 
 const nonEmpty = (v: unknown): boolean => typeof v === "string" && v !== "";
 
-/** First well-formed requirement on a Solana network. */
-function solanaRequirement(required: PaymentRequired): PaymentRequirements | null {
+/** First well-formed requirement on the run's kind of network: Solana, or an Ethereum-type one for Base. The guard checks which exactly. */
+function requirementOn(required: PaymentRequired, chain: Chain): PaymentRequirements | null {
+  const prefix = chain === "base" ? "eip155:" : "solana:";
   const r = required.accepts.find(
     (a) =>
       isObj(a) &&
       typeof a.network === "string" &&
-      a.network.startsWith("solana:") &&
+      a.network.startsWith(prefix) &&
       typeof a.amount === "string" &&
       /^\d+$/.test(a.amount) &&
       nonEmpty(a.asset) &&
@@ -137,11 +158,14 @@ export class SellerClient {
   private readonly now: () => number;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly timeouts: { read: number; paid: number };
+  /** the chain quotes are asked for and paid on */
+  private readonly chain: Chain;
 
   constructor(
     readonly config: SellerConfig,
-    deps: { fetch?: typeof fetch; signer?: Signer | null; now?: () => number; sleep?: (ms: number) => Promise<void>; timeouts?: { read: number; paid: number } } = {},
+    deps: { fetch?: typeof fetch; signer?: Signer | null; now?: () => number; sleep?: (ms: number) => Promise<void>; timeouts?: { read: number; paid: number }; chain?: Chain } = {},
   ) {
+    this.chain = deps.chain === "base" ? "base" : "solana";
     // The test seller is this app's own API, open to the owner only: the app's calls to it carry the owner key.
     // The key is never sent to another host.
     const own = config.id === "testseller" && /^http:\/\/(127\.0\.0\.1|localhost):\d+\//.test(`${config.baseUrl}/`);
@@ -172,6 +196,19 @@ export class SellerClient {
     return parsePlansFeed(parseJson(text), this.config.id);
   }
 
+  /** The system to order. A list that cannot be read leaves it out: the seller then says what is missing, before any payment. */
+  private async osId(provider: string): Promise<OsId | null> {
+    const known = OS_IDS.get(provider);
+    if (known !== undefined) return known;
+    try {
+      const response = await this.fetch(this.url("/compute/os"), { method: "GET", headers: { Accept: "application/json" }, signal: AbortSignal.timeout(this.timeouts.read) });
+      const text = await readTextCapped(response);
+      return response.ok ? ubuntuFrom(parseJson(text), provider) : null;
+    } catch {
+      return null;
+    }
+  }
+
   /** Paid or not, the seller's order endpoint gets the longer limit: its free quote alone has taken close to 30 s. */
   private postProvision(body: string, headers: Record<string, string> = {}): Promise<Response> {
     const signal = AbortSignal.timeout(this.timeouts.paid);
@@ -180,15 +217,15 @@ export class SellerClient {
 
   async quote(candidate: Candidate, region: string, opts: { sshPublicKey: string; maxTotalUsd: number }): Promise<Quote> {
     const hours = Math.ceil(candidate.hours);
-    const osId = osIdFor(candidate.offer.provider);
+    const osId = await this.osId(candidate.offer.provider);
     const body = JSON.stringify({
       plan: candidate.offer.id,
       region,
-      ...(osId === undefined ? {} : { os_id: osId }),
+      ...(osId === null ? {} : { os_id: osId }),
       label: LABEL,
       prepaid_hours: hours,
       ssh_public_key: opts.sshPublicKey,
-      network: "solana",
+      network: this.chain,
       max_total_usd: opts.maxTotalUsd,
     });
 
@@ -206,8 +243,8 @@ export class SellerClient {
       throw new QuoteError(refusal.code, refusal.detail);
     }
     const required = readPaymentRequired(response, text);
-    const req = required ? solanaRequirement(required) : null;
-    if (!req) throw new QuoteError("NO_402", `${this.config.label} asked for payment but did not say how to pay on Solana.`);
+    const req = required ? requirementOn(required, this.chain) : null;
+    if (!required || !req) throw new QuoteError("NO_402", `${this.config.label} asked for payment but did not say how to pay on ${this.chainName()}.`);
     const accepts = toAccepts(req);
     return {
       seller: this.config.id,
@@ -219,7 +256,12 @@ export class SellerClient {
       atomic: accepts.amount,
       accepts,
       body,
+      required: { ...required, accepts: [req] },
     };
+  }
+
+  private chainName(): string {
+    return this.chain === "base" ? "Base" : "Solana";
   }
 
   /** Why an unpaid request did not return a 402. */
@@ -252,9 +294,9 @@ export class SellerClient {
     }
     if (fresh.status !== 402) return { kind: "not_charged", ...this.refusal(fresh.status, freshText) };
     const required = readPaymentRequired(fresh, freshText);
-    const req = required ? solanaRequirement(required) : null;
+    const req = required ? requirementOn(required, this.chain) : null;
     if (!required || !req) {
-      return { kind: "not_charged", code: "SELLER_ERROR", detail: `${this.config.label} asked for payment but did not say how to pay on Solana.` };
+      return { kind: "not_charged", code: "SELLER_ERROR", detail: `${this.config.label} asked for payment but did not say how to pay on ${this.chainName()}.` };
     }
 
     // 2. the only call to pay; it signs for exactly the requirement the guard sees
@@ -288,7 +330,13 @@ export class SellerClient {
         last = `error ${response.status}, ${sellerReason(text)}`;
         continue;
       }
-      return this.paidOutcome(response, text);
+      const outcome = this.paidOutcome(response, text);
+      // An earlier try got no clear answer, so it may be the one that paid and made the machine. "Not accepted"
+      // now can just mean that this payment was already used: it says nothing about that first try.
+      if (outcome.kind === "not_charged" && last) {
+        return { kind: "unknown", detail: `${outcome.detail} An earlier try of the same payment got no clear answer (${last}), so it may have gone through.` };
+      }
+      return outcome;
     }
     return { kind: "unknown", detail: `${this.config.label} did not give a clear answer to the paid request after ${PAID_ATTEMPTS} tries (last: ${last}).` };
   }
@@ -313,16 +361,25 @@ export class SellerClient {
     return { kind: "unknown", detail: `${this.config.label} gave an unexpected answer to the paid request (error ${status}): ${said(text)}` };
   }
 
-  private async signed(method: "GET" | "DELETE", path: string): Promise<{ response: Response; text: string }> {
-    if (!this.signer) throw new Error(NO_WALLET);
-    const headers = await authHeaders(this.signer, { method, path, body: "", now: this.now });
+  /**
+   * `auth` is a sign-in the owner of the machine already signed elsewhere (an Ethereum wallet, in the
+   * browser); without it the client signs with its own wallet.
+   */
+  private async signed(method: "GET" | "DELETE", path: string, auth?: Record<string, string>): Promise<{ response: Response; text: string }> {
+    if (!auth && !this.signer) throw new Error(NO_WALLET);
+    const headers = auth ?? (await authHeaders(this.signer!, { method, path, body: "", now: this.now }));
     const signal = AbortSignal.timeout(method === "DELETE" ? this.timeouts.paid : this.timeouts.read);
     const response = await this.fetch(this.url(path), { method, headers: { Accept: "application/json", ...headers }, signal });
     return { response, text: await readTextCapped(response) };
   }
 
-  async instance(id: string): Promise<Instance | null> {
-    const { response, text } = await this.signed("GET", `/compute/instances/${encodeURIComponent(id)}`);
+  /** The path of one machine, as a wallet signs it. */
+  static instancePath(id: string): string {
+    return `/compute/instances/${encodeURIComponent(id)}`;
+  }
+
+  async instance(id: string, auth?: Record<string, string>): Promise<Instance | null> {
+    const { response, text } = await this.signed("GET", SellerClient.instancePath(id), auth);
     if (response.status === 404) return null;
     if (!response.ok) throw new Error(`${this.config.label} could not show machine ${id} (error ${response.status}): ${said(text)}`);
     const body = parseJson(text);
@@ -330,8 +387,11 @@ export class SellerClient {
     return toInstance(raw);
   }
 
-  async instances(): Promise<Instance[]> {
-    const { response, text } = await this.signed("GET", "/compute/instances");
+  /** The path of the wallet's machine list, as a wallet signs it. */
+  static readonly INSTANCES_PATH = "/compute/instances";
+
+  async instances(auth?: Record<string, string>): Promise<Instance[]> {
+    const { response, text } = await this.signed("GET", SellerClient.INSTANCES_PATH, auth);
     if (!response.ok) throw new Error(`${this.config.label} could not list your machines (error ${response.status}): ${said(text)}`);
     const body = parseJson(text);
     const rows = Array.isArray(body) ? body : isObj(body) && Array.isArray(body.instances) ? body.instances : isObj(body) && Array.isArray(body.orders) ? body.orders : null;
@@ -339,9 +399,11 @@ export class SellerClient {
     return rows.map(toInstance).filter((i): i is Instance => i !== null);
   }
 
-  async destroy(id: string): Promise<void> {
-    const { response, text } = await this.signed("DELETE", `/compute/instances/${encodeURIComponent(id)}`);
-    if (response.ok || response.status === 404) return;
+  async destroy(id: string, auth?: Record<string, string>): Promise<void> {
+    const { response, text } = await this.signed("DELETE", SellerClient.instancePath(id), auth);
+    // With the agent's own wallet a follow-up look confirms the machine is gone. A sign-in the owner signed
+    // elsewhere is good for this one call, so "not found" cannot be confirmed and is not taken for destroyed.
+    if (response.ok || (response.status === 404 && !auth)) return;
     throw new Error(`${this.config.label} could not destroy machine ${id} (error ${response.status}): ${said(text)}`);
   }
 }

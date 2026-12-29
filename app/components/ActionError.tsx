@@ -33,7 +33,7 @@ export function ActionError({ what, message, onDismiss }: { what: string; messag
       <p className="min-w-0 break-words text-bad">
         <span className="font-medium">{what}.</span> {period(sentence(message))}
       </p>
-      <button type="button" className={`shrink-0 text-[12px] leading-4 ${TEXT_BTN}`} onClick={onDismiss}>
+      <button type="button" className={`shrink-0 text-[14px] leading-5 ${TEXT_BTN}`} onClick={onDismiss}>
         Dismiss
       </button>
     </div>

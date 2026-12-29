@@ -2,7 +2,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import net from "node:net";
 import { DEFAULT_RULES } from "./types";
 import { betterMachine, choose, summarize, type Candidate, type RejectReason, type Rejection } from "./choose";
-import { checkPayment, NETWORKS, type Accepts } from "./guard";
+import { checkPayment, networkFor, type Accepts, type Chain } from "./guard";
 import { usdExact } from "./money";
 import type { Journal, JournalEntry } from "./journal";
 import { payerSignatureOf, type Payer, type PaymentRequired } from "./pay";
@@ -52,6 +52,20 @@ export type MarketRunView = {
   wallet: string | null;
   /** true once that wallet's approval was sent to the chain for this run (it may then be left unused if the run does not pay) */
   walletApproved: boolean;
+  /** the chain this run pays on: Base when an Ethereum wallet pays, else Solana */
+  chain: Chain;
+  /**
+   * True when the connected wallet pays the seller itself and so owns the machine (an Ethereum wallet, on
+   * Base). The app then cannot look at the machine or destroy it by itself: each needs that wallet's signature.
+   */
+  selfManaged: boolean;
+  /** when the wallet last signed a look at its machine; null when it never has, or the agent owns the machine */
+  checkedAt: number | null;
+  /**
+   * True when the connected wallet's payment was sent and the seller never said whether it made a machine.
+   * Only that wallet can ask the seller for its list of machines, so finding it needs a signature (see find()).
+   */
+  findable: boolean;
   agent: { name: string; ansName: string };
   sources: { name: string; ok: boolean; count: number; note: string | null }[];
   rows: OfferRow[];
@@ -141,9 +155,9 @@ export type MarketRunDeps = {
   log?: (line: string) => void;
   /**
    * Looks on chain for this run's transfer to the seller. Absent means the run cannot check.
-   * Never asked to pay; read-only.
+   * Never asked to pay; read-only. `tx` is null when the payment went through but its transaction was not found.
    */
-  findPayment?: (q: { payer: string; payTo: string; atomic: string; sinceMs: number; signature?: string; exclude?: string[] }) => Promise<{ tx: string } | null | "unavailable">;
+  findPayment?: (q: { payer: string; payTo: string; atomic: string; sinceMs: number; signature?: string; exclude?: string[] }) => Promise<{ tx: string | null } | null | "unavailable">;
   /** marks the overspend test's runs so they can never pass for the owner's */
   overspendTest?: boolean;
   /**
@@ -154,6 +168,7 @@ export type MarketRunDeps = {
 };
 
 const MAX_QUOTES = 3;
+const QUOTES_AT_ONCE = 3;
 const MAX_QUOTE_FAILURES = 8;
 const MAX_REGIONS = 3;
 const MAX_FALLBACKS = 3;
@@ -165,6 +180,8 @@ const PROBE_TRIES = 12;
 const PROBE_GAP_MS = 10_000;
 const PROBE_TIMEOUT_MS = 5_000;
 const EXPIRY_SLACK_MS = 120_000;
+/** How much later than the paid hours a machine found with the wallet's signature may end and still be this order's. */
+const LATE_START_MS = 15 * 60_000;
 const MAX_TIMER_MS = 2_147_483_647;
 const NO_WALLET = "Nothing was paid: no wallet is set up for this market.";
 const CHAIN_CHECKS = 6;
@@ -333,6 +350,13 @@ function mappedIpv4(ip: string): string | null {
 }
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** What the seller said to one unpaid quote request, after the check against the limits. */
+type Answer = { ok: true; q: Quote } | { ok: false; why: string; code: string; quoteUsd?: number; atomic?: string };
+
+/** One ranked plan while quotes are collected: its regions still to ask, and the answers not written down yet. */
+type Lane = { c: Candidate; key: string; regions: string[]; answers: { region: string; answer: Answer }[]; failed: number; quoted: boolean; done: boolean; asking: Promise<void> | null };
+
 const keyOf = (seller: string, id: string) => `${seller}\u0000${id}`;
 
 function tcpProbe(ip: string): Promise<boolean> {
@@ -399,6 +423,12 @@ export class MarketRun {
   private fallbackNotes: string[] = [];
   private choiceNote: string | null = null;
   private walletApproved = false;
+  /** a wallet-owned machine: when the wallet last looked at it, and whether a look or the ready step is under way */
+  private checkedAt: number | null = null;
+  private looking = false;
+  /** a payment was sent and the seller never said whether it made a machine */
+  private unanswered = false;
+  private readying = false;
   /** plan key -> the regions that failed for it, with the code */
   private readonly failures = new Map<string, { region: string; code: string }[]>();
   private ranked: Candidate[] = [];
@@ -446,6 +476,136 @@ export class MarketRun {
     return this.phase === "approval" && this.approval && this.current && sameCode(code, this.approval.code) ? this.approval : null;
   }
 
+  /** The quote this code would pay, with the seller's full payment terms; null when the run is not waiting or the code is wrong. */
+  awaitingQuote(code: string): Quote | null {
+    return this.awaiting(code) ? this.current : null;
+  }
+
+  /** True when the connected wallet pays the seller itself and owns the machine. */
+  private get self(): boolean {
+    return this.d.payer?.self === true;
+  }
+
+  private get chain(): Chain {
+    return this.d.payer?.chain === "base" ? "base" : "solana";
+  }
+
+  /**
+   * A wallet-owned machine, looked at with a sign-in its wallet just signed. The seller answers only to
+   * that wallet and takes each signature once, so this is the only way the run learns the machine's
+   * address or that it is gone.
+   */
+  async look(auth: Record<string, string>): Promise<{ ok: true } | { ok: false; error: string }> {
+    const m = this.machine;
+    const q = this.current;
+    if (!this.self || !m || !q) return { ok: false, error: "this run has no machine that your wallet owns" };
+    if (this.phase !== "provisioning" && this.phase !== "ready") return { ok: false, error: "this rental is over" };
+    if (this.looking) return { ok: false, error: "a check is already under way" };
+    this.looking = true;
+    try {
+      let inst: Instance | null;
+      try {
+        inst = await this.d.seller.instance(m.id, auth);
+      } catch (e) {
+        return { ok: false, error: msg(e) };
+      }
+      // "not found" is not taken for "gone": a seller can answer it for a moment, and ending the rental here
+      // would hide a machine that is still running. The rental ends when the seller says destroyed, or its time is up.
+      if (!inst) return { ok: false, error: "The seller does not list this machine for your wallet right now. Try again in a minute." };
+      // the rental may have ended while the seller was being asked (its time ran out): an ended run is not rewritten
+      if (this.phase !== "provisioning" && this.phase !== "ready") return { ok: false, error: "this rental is over" };
+      this.checkedAt = this.now();
+      if (inst.status === "destroyed") {
+        this.closeOwned("gone", "the seller reports the machine destroyed");
+        return { ok: true };
+      }
+      this.setMachine(q, inst);
+      if (this.phase === "provisioning" && !this.readying && inst.status === "active" && validIp(inst.ip)) void this.guarded(() => this.becomeReady(q, inst));
+      return { ok: true };
+    } finally {
+      this.looking = false;
+    }
+  }
+
+  private get findable(): boolean {
+    return this.self && this.unanswered && this.phase === "failed" && !this.machine && this.payment !== null && this.current !== null;
+  }
+
+  /**
+   * After a wallet-paid order whose answer never came: looks for its machine in the seller's list, with a
+   * sign-in the wallet just signed. Exactly one machine must fit the order (plan, region and end time) and not
+   * belong to another run; then the rental goes on with it. Anything else changes nothing. Never pays.
+   */
+  async find(auth: Record<string, string>): Promise<{ ok: true } | { ok: false; error: string }> {
+    const q = this.current;
+    if (!this.findable || !q) return { ok: false, error: "this run has no lost machine to look for" };
+    if (this.looking) return { ok: false, error: "a check is already under way" };
+    this.looking = true;
+    try {
+      let list: Instance[];
+      let others: Set<string>;
+      try {
+        list = await this.d.seller.instances(auth);
+        others = new Set(this.d.journal.all().flatMap((e) => (e.run !== this.d.id && e.instance ? [e.instance] : [])));
+      } catch (e) {
+        return { ok: false, error: msg(e) };
+      }
+      if (!this.findable || !this.payment) return { ok: false, error: "this run has no lost machine to look for" };
+      const ends = (this.intentAt ?? this.payment.at) + q.hours * 3600_000;
+      const fits = list.filter(
+        (m) =>
+          m.plan === q.candidate.offer.id &&
+          m.region === q.region &&
+          m.status !== "destroyed" &&
+          m.expiresAt !== null &&
+          m.expiresAt * 1000 >= ends - EXPIRY_SLACK_MS &&
+          m.expiresAt * 1000 <= ends + LATE_START_MS &&
+          !others.has(m.id),
+      );
+      if (fits.length === 0) {
+        return { ok: false, error: "The seller lists no machine for your wallet that fits this order right now. A new one can take a few minutes to show up, so try again." };
+      }
+      if (fits.length > 1) {
+        return { ok: false, error: `The seller lists more than one machine that fits this order (${fits.map((m) => m.id).join(", ")}), so none was picked. Check with the seller which one is yours.` };
+      }
+      const inst = fits[0];
+      this.paidAt ??= this.payment.at;
+      this.confirmPayment(null);
+      this.unanswered = false;
+      this.ended = false;
+      this.error = null;
+      this.checkedAt = this.now();
+      this.updateRow(q.candidate.offer, { note: null });
+      this.attempt(q.candidate.offer.id, q.region, `found ${inst.id} with your wallet's signature`, true);
+      this.safeAppend(this.entry("paid", q, { usd: this.payment.usd, tx: this.payment.tx, instance: inst.id, detail: "found in the seller's list with the wallet's signature" }));
+      void this.guarded(() => this.provision(q, inst));
+      return { ok: true };
+    } finally {
+      this.looking = false;
+    }
+  }
+
+  /** Destroys a wallet-owned machine with a sign-in its wallet just signed. */
+  async destroyOwned(auth: Record<string, string>): Promise<{ ok: true } | { ok: false; error: string }> {
+    const m = this.machine;
+    if (!this.self || !m || !this.current) return { ok: false, error: "this run has no machine that your wallet owns" };
+    if (m.status === "destroyed") return { ok: true };
+    // also after the prepaid time ran out: the app could not see the machine go, so its owner may still want to be sure
+    if (this.phase !== "provisioning" && this.phase !== "ready" && this.phase !== "failed" && this.phase !== "released") return { ok: false, error: "this rental has no machine to destroy yet" };
+    try {
+      await this.d.seller.destroy(m.id, auth);
+    } catch (e) {
+      return { ok: false, error: `Destroy failed, the machine may still be running: ${msg(e)}` };
+    }
+    if (this.phase === "released") {
+      // the rental was already over on the page; now the seller has confirmed the destroy
+      m.status = "destroyed";
+      return { ok: true };
+    }
+    this.closeOwned("destroyed", "destroyed with the wallet's signature");
+    return { ok: true };
+  }
+
   approve(code: string): { ok: true } | { ok: false; error: string } {
     if (this.phase !== "approval" || !this.approval || !this.current) return { ok: false, error: "the run is not waiting for approval" };
     if (!sameCode(code, this.approval.code)) return { ok: false, error: "the approval code does not match" };
@@ -464,6 +624,8 @@ export class MarketRun {
 
   destroy(): Promise<void> {
     if (this.ended && !this.machine) return Promise.resolve();
+    // a machine the visitor's wallet owns answers only to that wallet: see destroyOwned
+    if (this.self && this.machine) return Promise.resolve();
     if (this.phase === "approval") {
       this.cancel();
       return Promise.resolve();
@@ -493,6 +655,10 @@ export class MarketRun {
       askBeforePaying: this.d.askBeforePaying,
       wallet: this.d.payer?.funds ?? null,
       walletApproved: this.walletApproved,
+      chain: this.chain,
+      selfManaged: this.self,
+      checkedAt: this.checkedAt,
+      findable: this.findable,
       agent: this.d.agent,
       sources: this.sources,
       rows: this.rows,
@@ -528,6 +694,7 @@ export class MarketRun {
         try {
           return await this.afterSignature(this.current, "unclear", `the run stopped on an unexpected error: ${msg(e)}`);
         } catch (e2) {
+          this.unanswered = true;
           return this.fail(this.unconfirmedText("unclear", true), "PAYMENT_UNCONFIRMED", `after-payment check failed: ${msg(e2)}`);
         }
       }
@@ -624,17 +791,7 @@ export class MarketRun {
     } catch (e) {
       return this.fail(`Could not create an SSH key: ${msg(e)}`);
     }
-    for (const c of ranked) {
-      if (this.stopped || this.quotes.length >= MAX_QUOTES || this.quoteFailures >= MAX_QUOTE_FAILURES) break;
-      for (const region of c.regions.slice(0, MAX_REGIONS)) {
-        if (this.stopped || this.quoteFailures >= MAX_QUOTE_FAILURES) break;
-        const q = await this.tryQuote(c, region);
-        if (q) {
-          this.quotes.push(q);
-          break;
-        }
-      }
-    }
+    await this.collectQuotes(ranked);
     if (this.stopped) return;
     if (this.quotes.length === 0) return this.fail(`No seller gave a usable quote. The last problem: ${this.lastQuoteError || "no seller answered."}`);
     this.quotes.sort(cheapestThenBest);
@@ -642,16 +799,89 @@ export class MarketRun {
     return this.offer(this.quotes[0]);
   }
 
+  /**
+   * Asks for quotes a few at a time and ends up exactly where asking one by one would: each plan tries its
+   * regions in order, and a request is sent only when asking in ranked order would certainly have come to
+   * it, however the requests before it turn out. Answers are written down in ranked order, whatever order
+   * they arrive in. Once the run is stopped, nothing more is asked and later answers are dropped.
+   */
+  private async collectQuotes(ranked: Candidate[]): Promise<void> {
+    const lanes: Lane[] = ranked.map((c) => ({ c, key: keyOf(c.offer.seller, c.offer.id), regions: c.regions.slice(0, MAX_REGIONS), answers: [], failed: 0, quoted: false, done: false, asking: null }));
+    let first = 0; // the first lane whose answers are not all written down yet
+    while (!this.stopped) {
+      this.askNext(lanes);
+      for (; first < lanes.length; first++) {
+        const lane = lanes[first];
+        for (const { region, answer } of lane.answers.splice(0)) {
+          const q = this.takeAnswer(lane.c, region, answer);
+          if (q) this.quotes.push(q);
+        }
+        if (!lane.done) break;
+      }
+      const asking = lanes.flatMap((l) => l.asking ?? []);
+      if (asking.length === 0) return;
+      await Promise.race(asking);
+    }
+  }
+
+  /** Starts every request that is certain to be needed, best plan first, up to QUOTES_AT_ONCE under way. */
+  private askNext(lanes: Lane[]): void {
+    let asking = lanes.filter((l) => l.asking).length;
+    // the most quotes and failures the lanes before this one can still end with
+    let quotes = 0;
+    let failures = 0;
+    const open = new Set<string>();
+    for (const lane of lanes) {
+      if (asking >= QUOTES_AT_ONCE || quotes >= MAX_QUOTES || failures >= MAX_QUOTE_FAILURES) return;
+      // a plan listed twice waits for its first listing, which settles the regions already tried
+      if (!lane.done && !lane.asking && !open.has(lane.key) && failures + lane.failed < MAX_QUOTE_FAILURES) {
+        this.askLane(lane);
+        if (lane.asking) asking++;
+      }
+      if (!lane.done) open.add(lane.key);
+      if (!lane.done || lane.quoted) quotes++;
+      failures += lane.failed + (lane.done ? 0 : lane.regions.length + (lane.asking ? 1 : 0));
+    }
+  }
+
+  /** Asks for the lane's next region not tried before; the lane is done when there is none. */
+  private askLane(lane: Lane): void {
+    let region = lane.regions.shift();
+    while (region !== undefined && !this.firstTry(lane.c, region)) region = lane.regions.shift();
+    if (region === undefined) {
+      lane.done = true;
+      return;
+    }
+    const at = region;
+    lane.asking = this.askQuote(lane.c, at).then((answer) => {
+      lane.asking = null;
+      lane.answers.push({ region: at, answer });
+      if (answer.ok) lane.quoted = true;
+      else lane.failed++;
+      lane.done = answer.ok || lane.regions.length === 0;
+    });
+  }
+
   /** One unpaid quote, checked against the limits. Null when it failed (logged). */
   private async tryQuote(c: Candidate, region: string): Promise<Quote | null> {
+    return this.firstTry(c, region) ? this.takeAnswer(c, region, await this.askQuote(c, region)) : null;
+  }
+
+  /** Marks a plan and region as tried. False when it was tried before, or there is no key to ask with. */
+  private firstTry(c: Candidate, region: string): boolean {
     const k = `${keyOf(c.offer.seller, c.offer.id)}\u0000${region}`;
-    if (this.tried.has(k) || !this.key) return null;
+    if (this.tried.has(k) || !this.key) return false;
     this.tried.add(k);
+    return true;
+  }
+
+  /** Asks for one unpaid quote and checks it against the limits. Changes nothing in the run. */
+  private async askQuote(c: Candidate, region: string): Promise<Answer> {
     let q: Quote;
     try {
-      q = await this.d.seller.quote(c, region, { sshPublicKey: this.key.publicKey, maxTotalUsd: this.d.limits.budgetUsd });
+      q = await this.d.seller.quote(c, region, { sshPublicKey: this.key!.publicKey, maxTotalUsd: this.d.limits.budgetUsd });
     } catch (e) {
-      return e instanceof QuoteError ? this.quoteFailed(c, region, e.message, e.code) : this.quoteFailed(c, region, msg(e), "SELLER_ERROR");
+      return { ok: false, why: msg(e), code: e instanceof QuoteError ? e.code : "SELLER_ERROR" };
     }
     const g = checkPayment({
       accepts: q.accepts,
@@ -661,8 +891,15 @@ export class MarketRun {
       rateUsdHr: this.d.limits.rateUsdHr,
       hours: q.hours,
       alreadyPaid: this.alreadyPaid,
+      chain: this.chain,
     });
-    if (!g.ok) return this.quoteFailed(c, region, g.detail, g.code, q.amountUsd, q.atomic);
+    return g.ok ? { ok: true, q } : { ok: false, why: g.detail, code: g.code, quoteUsd: q.amountUsd, atomic: q.atomic };
+  }
+
+  /** Writes an answer down in the run's log and rows. Null when it is not a usable quote. */
+  private takeAnswer(c: Candidate, region: string, a: Answer): Quote | null {
+    if (!a.ok) return this.quoteFailed(c, region, a.why, a.code, a.quoteUsd, a.atomic);
+    const q = a.q;
     this.attempt(c.offer.id, region, `quoted ${usdExact(q.atomic)}`, true);
     this.updateRow(c.offer, { state: "quoted", region, hours: q.hours, quoteUsd: q.amountUsd, quoteExact: usdExact(q.atomic), note: null, code: null });
     return q;
@@ -734,7 +971,7 @@ export class MarketRun {
         exact: usdExact(q.atomic),
         surcharge: this.surchargeFor(q),
         token: "USDC",
-        network: NETWORKS[this.d.market].label,
+        network: networkFor(this.d.market, this.chain).label,
         payTo: q.accepts.payTo,
         plan: q.candidate.offer.id,
         region: q.region,
@@ -757,10 +994,13 @@ export class MarketRun {
     // machines that exist before this payment cannot be the one it buys
     // null when the list could not be read: then no machine is ever adopted by plan and region alone
     let before: Set<string> | null = null;
-    try {
-      before = new Set((await this.d.seller.instances()).map((i) => i.id));
-    } catch {
-      // without it an unknown outcome is reported as unknown, never matched to a machine
+    // a wallet that pays for itself owns its machines: their list answers only to its signature, so it is not asked for
+    if (!this.self) {
+      try {
+        before = new Set((await this.d.seller.instances()).map((i) => i.id));
+      } catch {
+        // without it an unknown outcome is reported as unknown, never matched to a machine
+      }
     }
 
     if (this.destroyRequested) return this.refuse("STOPPED", STOPPED);
@@ -789,6 +1029,7 @@ export class MarketRun {
         alreadyPaid: this.alreadyPaid || this.signing,
         payTo: q.accepts.payTo,
         payer: payer.address,
+        chain: this.chain,
       });
       if (!g.ok) {
         this.refusal = { code: g.code, detail: g.detail };
@@ -799,7 +1040,7 @@ export class MarketRun {
       this.alreadyPaid = true;
       // from here the money may be out: the payment shows as sent until it is confirmed
       this.payment = { usd: g.usd, atomic: accepts.amount, tx: null, at: this.now(), payer: payer.funds ?? payer.address, status: "unconfirmed" };
-      this.paySignature = payerSignatureOf(headers);
+      this.paySignature = payer.payReference?.() ?? payerSignatureOf(headers);
       return headers;
     };
 
@@ -850,7 +1091,7 @@ export class MarketRun {
     const paidUsd = this.payment?.usd ?? q.amountUsd;
     this.safeAppend(this.entry("unknown", q, { usd: paidUsd, detail: outcome.detail }));
     this.attempt(q.candidate.offer.id, q.region, outcome.detail, false, "UNKNOWN");
-    const found = this.d.adopt === false ? null : await this.findMachine(q, intentAt, before);
+    const found = this.d.adopt === false || this.self ? null : await this.findMachine(q, intentAt, before);
     if (!found) return this.afterSignature(q, "unclear", outcome.detail, true);
     this.paidAt = this.now();
     await this.lookUpTx(q);
@@ -869,8 +1110,14 @@ export class MarketRun {
     if (!unknownWritten) this.safeAppend(this.entry("unknown", q, { usd, detail }));
     this.updateRow(q.candidate.offer, { note: detail });
     const found = await this.checkChain(q, CHAIN_CHECKS);
+    this.unanswered = kind === "unclear";
     if (found && found !== "unavailable" && this.payment) {
       this.confirmPayment(found.tx);
+      if (this.self && this.unanswered) {
+        // the machine list answers only to the paying wallet, so nobody has looked: do not say none was made
+        this.safeAppend(this.entry("paid", q, { usd, tx: found.tx, instance: null, detail: "the seller took the payment and did not say whether it made a machine" }));
+        return this.fail(`The seller took one payment of ${usdExact(this.payment.atomic)} and did not say whether it made a machine.`, "MACHINE_UNKNOWN");
+      }
       this.safeAppend(this.entry("paid", q, { usd, tx: found.tx, instance: null, detail: "the seller kept the payment and delivered no machine" }));
       return this.fail(`The seller took one payment of ${usdExact(this.payment.atomic)} and did not deliver a machine.`, "SELLER_KEPT_PAYMENT");
     }
@@ -901,24 +1148,32 @@ export class MarketRun {
 
   /**
    * Looks for this run's transfer on chain. Null when the run has no chain check or looked and
-   * found nothing; "unavailable" when every lookup failed.
+   * found nothing; "unavailable" when every lookup failed. A payment that went through without a
+   * transaction to show for it is looked up again until the tries run out, then returned with a null `tx`.
    */
-  private async checkChain(q: Quote, tries: number): Promise<{ tx: string } | null | "unavailable"> {
+  private async checkChain(q: Quote, tries: number): Promise<{ tx: string | null } | null | "unavailable"> {
     const find = this.d.findPayment;
     const p = this.payment;
     if (!find || !p) return null;
     let looked = false;
+    let used = false;
     for (let i = 0; i < tries; i++) {
       if (i > 0) await this.sleep(CHAIN_GAP_MS);
       try {
         const base = { payer: p.payer, payTo: q.accepts.payTo, atomic: p.atomic, sinceMs: this.intentAt ?? this.startedAt };
         const r = await find(this.paySignature ? { ...base, signature: this.paySignature } : { ...base, exclude: this.otherRunsTx() });
-        if (r === null) looked = true;
+        if (r === null) {
+          // the newest look counts: "not used", or used up by a cancellation, takes back an earlier "used"
+          looked = true;
+          used = false;
+        }
         else if (r !== "unavailable" && typeof r?.tx === "string" && r.tx) return r;
+        else if (r !== "unavailable" && r?.tx === null) used = true;
       } catch (e) {
         this.log(`chain check failed: ${msg(e)}`);
       }
     }
+    if (used) return { tx: null };
     return looked ? null : "unavailable";
   }
 
@@ -965,9 +1220,27 @@ export class MarketRun {
     return null;
   }
 
+  /**
+   * When a wallet-owned machine's prepaid time ends: the hours that were paid for, or the seller's own
+   * figure when that is later. Never earlier: ending the rental here takes away the owner's only way to
+   * look at the machine through this app, so a short or wrong figure from the seller must not do it.
+   */
+  private ownedUntil(q: Quote): number {
+    const paidFor = (this.paidAt ?? this.now()) + q.hours * 3600_000;
+    return Math.max(paidFor, this.machine?.expiresAt ?? 0);
+  }
+
   private async provision(q: Quote, first: Instance): Promise<void> {
     this.setPhase("provisioning");
     this.setMachine(q, first);
+    if (this.self) {
+      // The wallet owns the machine. From here the run moves only when the wallet signs a look (see look()),
+      // and ends when the prepaid time is up or the wallet destroys the machine.
+      this.machine!.destroyAt = this.ownedUntil(q);
+      this.schedule();
+      if (first.status === "active" && validIp(first.ip)) return this.becomeReady(q, first);
+      return;
+    }
     let inst: Instance | null = first;
     for (let i = 0; !(inst && inst.status === "active" && validIp(inst.ip)); i++) {
       if (this.destroyRequested) return this.releaseOnRequest();
@@ -980,34 +1253,68 @@ export class MarketRun {
         inst = null;
       }
       if (inst) this.setMachine(q, inst);
+      if (inst?.status === "destroyed") return this.fail("The seller reports the machine destroyed before it was ready.");
     }
     if (this.destroyRequested) return this.releaseOnRequest();
+    return this.becomeReady(q, inst);
+  }
 
+  /** The machine is up: see whether it takes logins, record it, and start the clock to its end. */
+  private async becomeReady(q: Quote, inst: Instance): Promise<void> {
+    if (this.readying || this.phase !== "provisioning") return;
+    this.readying = true;
+    const first = inst;
     const ip = validIp(inst.ip)!;
     let port22: "open" | "closed" | "not checked" = "not checked";
     if (!TEST_NET_3.test(ip) && probeable(ip)) {
       port22 = "closed";
       for (let i = 0; i < PROBE_TRIES; i++) {
         if (i > 0) await this.sleep(PROBE_GAP_MS);
-        if (this.destroyRequested) return this.releaseOnRequest();
+        // ended meanwhile (a wallet-owned machine destroyed, or its time ran out)
+        if (this.phase !== "provisioning") return;
+        if (this.destroyRequested && !this.self) return this.releaseOnRequest();
         if (await this.probe(ip).catch(() => false)) {
           port22 = "open";
           break;
         }
       }
     }
-    if (!this.machine) return;
+    if (!this.machine || this.phase !== "provisioning") return;
     this.machine.port22 = port22;
     this.safeAppend(this.entry("active", q, { usd: this.payment?.usd ?? q.amountUsd, tx: this.payment?.tx ?? null, instance: first.id }));
 
     const paidAt = this.paidAt ?? this.now();
     const byHours = paidAt + this.d.need.hours * 3600_000;
-    this.machine.destroyAt = this.machine.expiresAt === null ? byHours : Math.min(byHours, this.machine.expiresAt);
+    // the agent destroys its own machine when the asked-for time is up; a wallet-owned one runs to the end of what was paid for
+    this.machine.destroyAt = this.self ? this.ownedUntil(q) : this.machine.expiresAt === null ? byHours : Math.min(byHours, this.machine.expiresAt);
     this.readyAt = this.now();
     this.setPhase("ready");
     this.record("accepted", null);
-    if (this.destroyRequested) return this.startRelease();
+    if (this.destroyRequested && !this.self) return this.startRelease();
     this.schedule();
+  }
+
+  /**
+   * The end of a wallet-owned machine as far as this app can know it: its wallet destroyed it, the seller
+   * no longer lists it, or its prepaid time ran out. The app never destroyed it itself and says so.
+   */
+  private closeOwned(how: "destroyed" | "gone" | "expired", detail: string): void {
+    const m = this.machine;
+    const q = this.current;
+    if (!m || this.phase === "released") return;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    m.status = how;
+    m.ip = null;
+    m.ssh = null;
+    if (q) this.safeAppend(this.entry("released", q, { usd: this.payment?.usd ?? q.amountUsd, tx: this.payment?.tx ?? null, instance: m.id, detail }));
+    this.record("accepted", how === "expired" ? null : `${detail} before it was ready`);
+    this.releasedAt = this.now();
+    this.error = null;
+    this.setPhase("released");
+    this.end();
   }
 
   private schedule(): void {
@@ -1017,6 +1324,12 @@ export class MarketRun {
     const delay = Math.min(Math.max(at - this.now(), 1), MAX_TIMER_MS);
     this.timer = setTimeout(() => {
       this.timer = null;
+      if (this.self) {
+        // nothing here can destroy a wallet-owned machine: when its prepaid time is up the run is over
+        if (this.phase !== "ready" && this.phase !== "provisioning") return;
+        if (this.now() < at) return this.schedule();
+        return this.closeOwned("expired", "the prepaid time ended; the paying wallet owns the machine, so this app did not destroy it");
+      }
       if (this.phase !== "ready") return;
       if (this.now() < at) return this.schedule();
       void this.destroy();
@@ -1026,6 +1339,8 @@ export class MarketRun {
 
   /** Retries the destroy every 60 s, at most 10 times; release() clears it. */
   private armDestroyRetry(): void {
+    // a wallet-owned machine cannot be destroyed from here, however often it is tried
+    if (this.self) return;
     if (!this.machine || this.machine.status === "destroyed" || this.phase === "released") return;
     if (this.destroyRetries >= DESTROY_RETRIES) return;
     if (this.timer) clearTimeout(this.timer);
@@ -1039,7 +1354,7 @@ export class MarketRun {
 
   private startRelease(): Promise<void> {
     if (this.destroying) return this.destroying;
-    if (this.phase === "released" || !this.machine) return Promise.resolve();
+    if (this.phase === "released" || !this.machine || this.self) return Promise.resolve();
     this.destroying = this.release().finally(() => {
       this.destroying = null;
     });

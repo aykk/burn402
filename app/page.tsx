@@ -6,9 +6,10 @@ import type { Snapshot } from "@/lib/demo/snapshot";
 import type { PriceComparison } from "@/lib/market/prices/compare";
 import type { MarketRunView } from "@/lib/market/run";
 import { BudgetMeter } from "@/app/components/BudgetMeter";
+import { Guard, RunControls } from "@/app/components/Fallback";
 import { LogDrawer } from "@/app/components/LogDrawer";
 import type { Send } from "@/app/components/MachinePanel";
-import { MarketPanel } from "@/app/components/MarketPanel";
+import { MarketPanel, step } from "@/app/components/MarketPanel";
 import { MarketPrices } from "@/app/components/MarketPrices";
 import { NeedForm, needText, type CompareBody, type NeedDraft } from "@/app/components/NeedForm";
 import { MARKET_NAME, hoursText, panelBody } from "@/app/components/market-copy";
@@ -117,9 +118,14 @@ export default function Page() {
   const [announcement, setAnnouncement] = useState("");
   useEffect(() => {
     if (!snap) return;
-    const said = marketAnnouncement(lastMark.current, run);
-    lastMark.current = run ? marketMark(run) : null;
-    if (said) setAnnouncement(said);
+    // An error thrown in an effect would take the whole page down, buttons included, for a missing sentence.
+    try {
+      const said = marketAnnouncement(lastMark.current, run);
+      lastMark.current = run ? marketMark(run) : null;
+      if (said) setAnnouncement(said);
+    } catch (e) {
+      console.error("This run's change could not be announced", e);
+    }
   }, [snap, run]);
 
   /** Posts and reloads; resolves to the failure, or to the server's own note on success (destroy can say "nothing is running"). */
@@ -179,6 +185,9 @@ export default function Page() {
     setStartSignal((k) => k + 1);
   };
 
+  // The comparison takes the ended run's place, so its close control goes back to that run.
+  const comparedOverRun = run !== null && panelBody(run, true) === "compare";
+  const runStep = run ? step(run) : "none";
   const running = run !== null && !ENDED.has(run.phase);
   const pinned = run !== null && PINNED.has(run.phase);
   // When the run ends the meter stays pinned a moment longer, so the drain and the flame going out are seen.
@@ -264,19 +273,21 @@ export default function Page() {
       {/* From the payment until the machine is gone the meter stays in view (pinned in globals.css, on screens
           big enough to spare the room); the page-colored strip above it hides what scrolls underneath. */}
       <div ref={meterRef} tabIndex={-1} className={`mt-1 shrink-0 bg-background pt-3 focus:outline-none ${pinned || lingering ? "meter-pinned" : ""}`}>
-        <BudgetMeter
-          agentName={null}
-          formBudgetUsd={draft.budgetUsd}
-          formRateUsdHr={draft.rateUsdHr}
-          draftValid={draft.valid}
-          listed={listed}
-          job={run}
-          nowMs={nowMs}
-        />
+        <Guard what="The budget meter" resetKey={runStep} note="The budget limit itself still holds.">
+          <BudgetMeter
+            agentName={null}
+            formBudgetUsd={draft.budgetUsd}
+            formRateUsdHr={draft.rateUsdHr}
+            draftValid={draft.valid}
+            listed={listed}
+            job={run}
+            nowMs={nowMs}
+          />
+        </Guard>
       </div>
 
       {run && !running && (
-        <div className="mt-3 shrink-0 lg:hidden">
+        <div className="mt-5 shrink-0 lg:hidden">
           <button type="button" className={BTN} onClick={rentAnother}>
             Start another rental
           </button>
@@ -310,25 +321,27 @@ export default function Page() {
           of the width for the plan table. Below lg the columns stack, with the run first while there is one. */}
       <section className="mt-6 grid grid-cols-[minmax(0,1fr)] gap-8 lg:grid-cols-[17rem_minmax(0,1fr)] lg:gap-10">
         <div id="need" className={`form-col lg:pb-6 ${run ? "border-t border-rule pt-8 lg:border-t-0 lg:pt-0" : ""}`}>
-          <NeedForm
-            snap={snap}
-            run={run}
-            collapsed={running}
-            running={running}
-            resetSignal={resetSignal}
-            onDraftChange={setDraft}
-            onStart={async (body) => {
-              const failed = await post("/api/market/run", body);
-              if (!failed) {
-                setStartSignal((k) => k + 1);
-                dropCompare();
-              }
-              return failed;
-            }}
-            onCompare={comparePrices}
-            compareClosed={compareClosed}
-            onNeedChange={setWant}
-          />
+          <Guard what="The form" resetKey={String(resetSignal)} note="Reload the page if it doesn't come back.">
+            <NeedForm
+              snap={snap}
+              run={run}
+              collapsed={running}
+              running={running}
+              resetSignal={resetSignal}
+              onDraftChange={setDraft}
+              onStart={async (body) => {
+                const failed = await post("/api/market/run", body);
+                if (!failed) {
+                  setStartSignal((k) => k + 1);
+                  dropCompare();
+                }
+                return failed;
+              }}
+              onCompare={comparePrices}
+              compareClosed={compareClosed}
+              onNeedChange={setWant}
+            />
+          </Guard>
         </div>
 
         <div
@@ -336,35 +349,50 @@ export default function Page() {
             run ? "order-first lg:order-none" : "border-t pt-8 lg:border-t-0"
           }`}
         >
-          <MarketPanel
-            run={run}
-            nowMs={nowMs}
-            listed={listed}
-            focusSignal={startSignal}
-            walletReady={snap?.walletReady ?? { test: false, real: false }}
-            post={post}
-            send={send}
-            preview={want ? <PlanPreview state={preview} /> : null}
-            compare={
-              compare && (
-                <MarketPrices
-                  key={compare.seq}
-                  prices={compare.prices}
-                  loading={compare.prices === null}
-                  heading="h2"
-                  onClose={closeCompare}
-                  onBack={run && panelBody(run, true) === "compare" ? backToRun : undefined}
-                  focusOnShow
-                  intro={`For ${needText(compare.need)}, ${hoursText(compare.need.hours)}, on the ${MARKET_NAME[compare.market].toLowerCase()}.`}
-                  outro="Nothing was rented or paid."
-                />
-              )
-            }
-          />
+          <Guard what="This part of the page" resetKey={runStep} controls={<RunControls run={run} send={send} />}>
+            <MarketPanel
+              run={run}
+              nowMs={nowMs}
+              listed={listed}
+              focusSignal={startSignal}
+              walletReady={snap?.walletReady ?? { test: false, real: false }}
+              post={post}
+              send={send}
+              preview={
+                want ? (
+                  <Guard what="The list of plans" resetKey={wantKey ?? ""}>
+                    <PlanPreview state={preview} />
+                  </Guard>
+                ) : null
+              }
+              compare={
+                compare && (
+                  <Guard key={compare.seq} what="The price table" resetKey={compare.prices ? "in" : "loading"} controls={
+                    <button type="button" className={BTN} onClick={comparedOverRun ? backToRun : closeCompare}>
+                      {comparedOverRun ? "Back to the last run" : "Close"}
+                    </button>
+                  }>
+                    <MarketPrices
+                      prices={compare.prices}
+                      loading={compare.prices === null}
+                      heading="h2"
+                      onClose={closeCompare}
+                      onBack={comparedOverRun ? backToRun : undefined}
+                      focusOnShow
+                      intro={`For ${needText(compare.need)}, ${hoursText(compare.need.hours)}, on the ${MARKET_NAME[compare.market].toLowerCase()}.`}
+                      outro="Comparing prices rents nothing and pays nothing."
+                    />
+                  </Guard>
+                )
+              }
+            />
+          </Guard>
         </div>
       </section>
 
-      <LogDrawer open={drawer} onClose={closeDrawer} log={snap?.log ?? []} returnFocus={logButton} />
+      <Guard what="The log" resetKey={drawer ? "open" : "shut"}>
+        <LogDrawer open={drawer} onClose={closeDrawer} log={snap?.log ?? []} returnFocus={logButton} />
+      </Guard>
 
       <p role="status" aria-live="polite" aria-atomic="true" className="sr-only">
         {announcement}
