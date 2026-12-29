@@ -1,6 +1,6 @@
 # Handover: December 2026 upgrade
 
-Branch `upgrade-2026-12`, made from `x402-market` (`631805f`). Local only, nothing pushed. Written 2026-12-23, updated 2026-12-28.
+Branch `upgrade-2026-12`, made from `x402-market` (`631805f`). Pushed on 2026-12-28 with a pull request into `main`. Written 2026-12-23, updated 2026-12-28.
 
 ## What changed
 
